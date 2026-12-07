@@ -1,0 +1,768 @@
+"""
+High-Quality Vectorized NumPy + PIL 3D PBR Studio Renderer for SideFX Houdini 20.5.
+Features:
+  - Extracts real triangulated geometry directly from Houdini SOPs (supports Packed Prims, Cd, gear_id, etc.)
+  - Exact perspective Z-buffered rasterization (zero sorting artifacts)
+  - Orthographic Key-Light Shadow Map with 3x3 PCF soft shadows (self-shadowing + studio floor shadows)
+  - Deferred PBR Shading (metallic & dielectric specular, plastic clearcoat, 3-point lighting)
+  - Screen-Space Ambient Occlusion (SSAO) for crisp crevice depth
+  - Infinite studio floor plane with soft horizon fade & grid
+  - ACES Filmic tone mapping + 2x Supersampled Anti-Aliasing (SSAA)
+  - Crisp Cyrillic/Latin PIL banner & comparison-grid composer (Segoe UI)
+"""
+
+import math
+import os
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
+import hou
+
+
+def _extract_sop_mesh(sop_node, frame=1, material_mode="cd_matte", double_sided=False, wire_radius=0.0):
+    """Cook a SOP node at `frame`, unpack & triangulate, and return NumPy mesh arrays."""
+    hou.setFrame(frame)
+    sop_node.cook(force=True)
+
+    obj = hou.node("/obj")
+    prep = obj.createNode("geo", "tmp_render_prep")
+    try:
+        om = prep.createNode("object_merge", "in_geo")
+        om.parm("objpath1").set(sop_node.path())
+        om.parm("xformtype").set(1)
+
+        unpack = prep.createNode("unpack", "unpack_all")
+        unpack.setInput(0, om)
+        unpack.parm("transfer_attributes").set("Cd N uv gear_id gear_layer pbr_rough pbr_metal pbr_coat")
+
+        clean = prep.createNode("attribwrangle", "keep_polys")
+        clean.setInput(0, unpack)
+        clean.parm("class").set(1)
+        clean.parm("snippet").set(
+            'if (primvertexcount(0, @primnum) < 3) removeprim(0, @primnum, 1);\n'
+        )
+
+        if wire_radius > 0.0:
+            only_wires = prep.createNode("attribwrangle", "keep_wires")
+            only_wires.setInput(0, unpack)
+            only_wires.parm("class").set(1)
+            only_wires.parm("snippet").set(
+                'if (primvertexcount(0, @primnum) != 2) removeprim(0, @primnum, 1);\n'
+            )
+            pw = prep.createNode("polywire", "wire_to_tubes")
+            pw.setInput(0, only_wires)
+            pw.parm("radius").set(wire_radius)
+            pw.parm("div").set(5)
+            pw.parm("segs").set(1)
+            merge_pw = prep.createNode("merge", "merge_polys_and_wires")
+            merge_pw.setInput(0, clean)
+            merge_pw.setInput(1, pw)
+            pre_div = merge_pw
+        else:
+            pre_div = clean
+
+        div = prep.createNode("divide", "triangulate")
+        div.setInput(0, pre_div)
+        if div.parm("convex"):
+            div.parm("convex").set(1)
+        if div.parm("numsides"):
+            div.parm("numsides").set(3)
+
+        mat_wr = prep.createNode("attribwrangle", "prep_mat")
+        mat_wr.setInput(0, div)
+        mat_wr.parm("class").set(1)
+
+        if material_mode == "gear_metal":
+            mat_wr.parm("snippet").set(
+                'int gid = hasprimattrib(0, "gear_id") ? i@gear_id : 0;\n'
+                'int gl  = hasprimattrib(0, "gear_layer") ? i@gear_layer : 0;\n'
+                'if (gid == -100) {\n'
+                '    v@render_cd = set(0.18, 0.21, 0.27);\n'
+                '    f@rough = 0.40; f@metal = 0.72; f@coat = 0.0;\n'
+                '} else if (gid == -101) {\n'
+                '    v@render_cd = set(0.82, 0.85, 0.90);\n'
+                '    f@rough = 0.20; f@metal = 0.92; f@coat = 0.0;\n'
+                '} else if (gid < 0) {\n'
+                '    v@render_cd = set(0.74, 0.78, 0.85);\n'
+                '    f@rough = 0.24; f@metal = 0.90; f@coat = 0.0;\n'
+                '} else if (inprimgroup(0, "compound_collars", @primnum)) {\n'
+                '    v@render_cd = set(0.82, 0.50, 0.20);\n'
+                '    f@rough = 0.28; f@metal = 0.88; f@coat = 0.0;\n'
+                '} else if (gl % 2 == 1) {\n'
+                '    v@render_cd = set(0.88, 0.60, 0.22);\n'
+                '    f@rough = 0.26; f@metal = 0.88; f@coat = 0.0;\n'
+                '} else {\n'
+                '    v@render_cd = set(0.95, 0.74, 0.28);\n'
+                '    f@rough = 0.24; f@metal = 0.90; f@coat = 0.0;\n'
+                '}\n'
+            )
+        elif material_mode == "cd_plastic":
+            mat_wr.parm("snippet").set(
+                'vector c = set(0.22, 0.62, 0.92);\n'
+                'if (hasprimattrib(0, "Cd")) {\n'
+                '    c = prim(0, "Cd", @primnum);\n'
+                '} else if (haspointattrib(0, "Cd")) {\n'
+                '    int pts[] = primpoints(0, @primnum);\n'
+                '    vector acc = {0,0,0};\n'
+                '    foreach (int p; pts) acc += point(0, "Cd", p);\n'
+                '    c = acc / max(1, len(pts));\n'
+                '} else if (hasvertexattrib(0, "Cd")) {\n'
+                '    int vs[] = primvertices(0, @primnum);\n'
+                '    vector acc = {0,0,0};\n'
+                '    foreach (int v; vs) acc += vertex(0, "Cd", v);\n'
+                '    c = acc / max(1, len(vs));\n'
+                '}\n'
+                'v@render_cd = clamp(c, set(0.02,0.02,0.02), set(1,1,1));\n'
+                'f@rough = 0.22; f@metal = 0.02; f@coat = 0.45;\n'
+            )
+        elif material_mode == "custom_pbr":
+            mat_wr.parm("snippet").set(
+                'vector c = hasprimattrib(0, "Cd") ? prim(0, "Cd", @primnum) : set(0.5, 0.5, 0.5);\n'
+                'v@render_cd = clamp(c, set(0.02,0.02,0.02), set(1,1,1));\n'
+                'f@rough = hasprimattrib(0, "pbr_rough") ? prim(0, "pbr_rough", @primnum) : 0.60;\n'
+                'f@metal = hasprimattrib(0, "pbr_metal") ? prim(0, "pbr_metal", @primnum) : 0.0;\n'
+                'f@coat  = hasprimattrib(0, "pbr_coat")  ? prim(0, "pbr_coat",  @primnum) : 0.0;\n'
+            )
+        else:
+            mat_wr.parm("snippet").set(
+                'vector c = set(0.70, 0.72, 0.75);\n'
+                'if (hasprimattrib(0, "Cd")) {\n'
+                '    c = prim(0, "Cd", @primnum);\n'
+                '} else if (haspointattrib(0, "Cd")) {\n'
+                '    int pts[] = primpoints(0, @primnum);\n'
+                '    vector acc = {0,0,0};\n'
+                '    foreach (int p; pts) acc += point(0, "Cd", p);\n'
+                '    c = acc / max(1, len(pts));\n'
+                '} else if (hasvertexattrib(0, "Cd")) {\n'
+                '    int vs[] = primvertices(0, @primnum);\n'
+                '    vector acc = {0,0,0};\n'
+                '    foreach (int v; vs) acc += vertex(0, "Cd", v);\n'
+                '    c = acc / max(1, len(vs));\n'
+                '}\n'
+                'v@render_cd = clamp(c, set(0.02,0.02,0.02), set(1,1,1));\n'
+                'f@rough = 0.72; f@metal = 0.0; f@coat = 0.0;\n'
+            )
+
+        mat_wr.cook(force=True)
+        geo = mat_wr.geometry()
+        n_pts = len(geo.points())
+        n_prims = len(geo.prims())
+        if n_pts == 0 or n_prims == 0:
+            return None
+
+        P = np.nan_to_num(
+            np.frombuffer(geo.pointFloatAttribValuesAsString("P"), dtype=np.float32).reshape(-1, 3).copy(),
+            nan=0.0, posinf=0.0, neginf=0.0,
+        )
+        Cd = np.nan_to_num(
+            np.frombuffer(geo.primFloatAttribValuesAsString("render_cd"), dtype=np.float32).reshape(-1, 3).copy(),
+            nan=0.5, posinf=1.0, neginf=0.0,
+        )
+        Cd = np.power(np.clip(Cd, 0.0, 1.0), 1.95)
+        rough = np.clip(np.nan_to_num(
+            np.frombuffer(geo.primFloatAttribValuesAsString("rough"), dtype=np.float32).copy(),
+            nan=0.6, posinf=1.0, neginf=0.04,
+        ), 0.04, 1.0)
+        metal = np.clip(np.nan_to_num(
+            np.frombuffer(geo.primFloatAttribValuesAsString("metal"), dtype=np.float32).copy(),
+            nan=0.0, posinf=1.0, neginf=0.0,
+        ), 0.0, 1.0)
+        coat = np.clip(np.nan_to_num(
+            np.frombuffer(geo.primFloatAttribValuesAsString("coat"), dtype=np.float32).copy(),
+            nan=0.0, posinf=1.0, neginf=0.0,
+        ), 0.0, 1.0)
+
+        tris = np.empty((n_prims, 3), dtype=np.int32)
+        for i, pr in enumerate(geo.prims()):
+            vs = pr.vertices()
+            if len(vs) >= 3:
+                tris[i, 0] = vs[0].point().number()
+                tris[i, 1] = vs[1].point().number()
+                tris[i, 2] = vs[2].point().number()
+
+        v0 = P[tris[:, 0]]
+        v1 = P[tris[:, 1]]
+        v2 = P[tris[:, 2]]
+        fn = -np.cross(v1 - v0, v2 - v0)
+        fn_len = np.linalg.norm(fn, axis=1, keepdims=True)
+        valid = fn_len[:, 0] > 1e-10
+        fn = np.where(fn_len > 1e-10, fn / np.maximum(fn_len, 1e-10), np.array([[0.0, 1.0, 0.0]], dtype=np.float32))
+
+        return {
+            "P": P,
+            "tris": tris[valid],
+            "Cd": Cd[valid],
+            "rough": rough[valid],
+            "metal": metal[valid],
+            "coat": coat[valid],
+            "fn": fn[valid],
+            "double_sided": double_sided,
+        }
+    finally:
+        prep.destroy()
+
+
+def _look_at(eye, target, up=np.array([0.0, 1.0, 0.0], dtype=np.float32)):
+    f = target - eye
+    f = f / np.linalg.norm(f)
+    r = np.cross(f, up)
+    r_n = np.linalg.norm(r)
+    if r_n < 1e-6:
+        r = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+    else:
+        r = r / r_n
+    u = np.cross(r, f)
+    return r, u, f
+
+
+def _rasterize_shadow_map(v0, v1, v2, light_dir, center, radius, sm_size=768):
+    """Orthographic depth buffer from key light for soft PCF shadows."""
+    ld = light_dir / np.linalg.norm(light_dir)
+    eye = center + ld * (radius * 4.0)
+    r, u, f = _look_at(eye, center)
+
+    extent = radius * 1.45
+    inv_ext = 1.0 / max(extent, 1e-4)
+
+    def proj_ortho(pts):
+        d = pts - eye
+        lx = (d @ r) * inv_ext
+        ly = (d @ u) * inv_ext
+        lz = d @ f
+        sx = (lx * 0.5 + 0.5) * sm_size
+        sy = (0.5 - ly * 0.5) * sm_size
+        return sx, sy, lz
+
+    x0, y0, z0 = proj_ortho(v0)
+    x1, y1, z1 = proj_ortho(v1)
+    x2, y2, z2 = proj_ortho(v2)
+
+    zbuf = np.full((sm_size, sm_size), 1e9, dtype=np.float32)
+
+    minx = np.maximum(0, np.floor(np.minimum(np.minimum(x0, x1), x2)).astype(np.int32))
+    maxx = np.minimum(sm_size - 1, np.ceil(np.maximum(np.maximum(x0, x1), x2)).astype(np.int32))
+    miny = np.maximum(0, np.floor(np.minimum(np.minimum(y0, y1), y2)).astype(np.int32))
+    maxy = np.minimum(sm_size - 1, np.ceil(np.maximum(np.maximum(y0, y1), y2)).astype(np.int32))
+
+    area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0)
+    valid = (np.abs(area) > 1e-4) & (minx <= maxx) & (miny <= maxy)
+    idxs = np.nonzero(valid)[0]
+
+    for i in idxs:
+        ix0, ix1, iy0, iy1 = minx[i], maxx[i], miny[i], maxy[i]
+        ax, ay, az = x0[i], y0[i], z0[i]
+        bx, by, bz = x1[i], y1[i], z1[i]
+        cx, cy, cz = x2[i], y2[i], z2[i]
+        inv_a = 1.0 / area[i]
+
+        xs = np.arange(ix0, ix1 + 1, dtype=np.float32) + 0.5
+        ys = np.arange(iy0, iy1 + 1, dtype=np.float32) + 0.5
+        px = xs[None, :]
+        py = ys[:, None]
+
+        w0 = ((bx - px) * (cy - py) - (by - py) * (cx - px)) * inv_a
+        w1 = ((cx - px) * (ay - py) - (cy - py) * (ax - px)) * inv_a
+        w2 = 1.0 - w0 - w1
+        mask = (w0 >= -1e-4) & (w1 >= -1e-4) & (w2 >= -1e-4)
+        if not mask.any():
+            continue
+        z = w0 * az + w1 * bz + w2 * cz
+        sub = zbuf[iy0:iy1 + 1, ix0:ix1 + 1]
+        upd = mask & (z < sub)
+        if upd.any():
+            sub[upd] = z[upd]
+
+    return zbuf, eye, r, u, f, inv_ext, sm_size
+
+
+def _sample_shadow_pcf(world_pos, sm_data, bias=0.015):
+    zbuf, eye, r, u, f, inv_ext, sm_size = sm_data
+    d = world_pos - eye
+    lx = (d @ r) * inv_ext
+    ly = (d @ u) * inv_ext
+    lz = d @ f
+    sx = (lx * 0.5 + 0.5) * sm_size
+    sy = (0.5 - ly * 0.5) * sm_size
+
+    in_b = (sx >= 1.5) & (sx < sm_size - 2.5) & (sy >= 1.5) & (sy < sm_size - 2.5)
+    ix = np.clip(np.round(sx).astype(np.int32), 1, sm_size - 2)
+    iy = np.clip(np.round(sy).astype(np.int32), 1, sm_size - 2)
+
+    lit = np.zeros_like(lz, dtype=np.float32)
+    for dy in (-1, 0, 1):
+        for dx in (-1, 0, 1):
+            lit += (lz - bias <= zbuf[iy + dy, ix + dx]).astype(np.float32)
+    lit *= (1.0 / 9.0)
+    return np.where(in_b, lit, 1.0)
+
+
+def _compute_ssao(depth, valid_mask, radius_px=8, strength=0.45):
+    """Fast vectorized 12-tap Screen-Space Ambient Occlusion on camera depth buffer."""
+    H, W = depth.shape
+    occ = np.zeros((H, W), dtype=np.float32)
+    d_scale = np.percentile(depth[valid_mask], 50) if valid_mask.any() else 1.0
+    rng = max(d_scale * 0.045, 0.015)
+
+    offsets = [
+        (radius_px, 0), (-radius_px, 0), (0, radius_px), (0, -radius_px),
+        (int(radius_px * 0.7), int(radius_px * 0.7)), (-int(radius_px * 0.7), int(radius_px * 0.7)),
+        (int(radius_px * 0.7), -int(radius_px * 0.7)), (-int(radius_px * 0.7), -int(radius_px * 0.7)),
+        (radius_px * 2, 0), (-radius_px * 2, 0), (0, radius_px * 2), (0, -radius_px * 2),
+    ]
+    for dx, dy in offsets:
+        shifted = np.roll(np.roll(depth, dy, axis=0), dx, axis=1)
+        diff = depth - shifted
+        contrib = np.clip((diff - rng * 0.04) / rng, 0.0, 1.0) * (diff < rng * 2.5)
+        occ += contrib
+
+    occ = occ / float(len(offsets))
+    return np.clip(1.0 - occ * strength * 1.85, 0.30, 1.0)
+
+
+def _aces_tonemap(rgb):
+    a, b, c, d, e = 2.51, 0.03, 2.43, 0.59, 0.14
+    x = np.maximum(rgb, 0.0)
+    mapped = (x * (a * x + b)) / (x * (c * x + d) + e)
+    return np.clip(mapped, 0.0, 1.0)
+
+
+def render_sop_studio(
+    sop_node,
+    out_png,
+    res=(1000, 660),
+    ssaa=2,
+    cam_angles=(34.0, 26.0),
+    cam_dist_mult=1.65,
+    fov_deg=36.0,
+    look_offset=(0.0, 0.0, 0.0),
+    cam_pos=None,
+    cam_target=None,
+    cam_up=None,
+    material_mode="cd_matte",
+    double_sided=False,
+    wire_radius=0.0,
+    frame=1,
+    add_floor=True,
+    floor_y=None,
+    bg_top=(0.06, 0.075, 0.105),
+    bg_bot=(0.10, 0.12, 0.16),
+    floor_color=(0.085, 0.095, 0.125),
+    floor_grid=False,
+    key_intensity=2.35,
+    fill_intensity=0.62,
+    rim_intensity=1.05,
+    ambient_intensity=0.28,
+    exposure=1.05,
+):
+    """Render a Houdini SOP node into a studio-lit PBR PNG image."""
+    with np.errstate(all="ignore"):
+        return _render_sop_studio_impl(
+            sop_node,
+            out_png=out_png,
+            res=res,
+            ssaa=ssaa,
+            cam_angles=cam_angles,
+            cam_dist_mult=cam_dist_mult,
+            fov_deg=fov_deg,
+            look_offset=look_offset,
+            cam_pos=cam_pos,
+            cam_target=cam_target,
+            cam_up=cam_up,
+            material_mode=material_mode,
+            double_sided=double_sided,
+            wire_radius=wire_radius,
+            frame=frame,
+            add_floor=add_floor,
+            floor_y=floor_y,
+            bg_top=bg_top,
+            bg_bot=bg_bot,
+            floor_color=floor_color,
+            floor_grid=floor_grid,
+            key_intensity=key_intensity,
+            fill_intensity=fill_intensity,
+            rim_intensity=rim_intensity,
+            ambient_intensity=ambient_intensity,
+            exposure=exposure,
+        )
+
+
+def _render_sop_studio_impl(
+    sop_node,
+    out_png,
+    res=(1000, 660),
+    ssaa=2,
+    cam_angles=(34.0, 26.0),
+    cam_dist_mult=1.65,
+    fov_deg=36.0,
+    look_offset=(0.0, 0.0, 0.0),
+    cam_pos=None,
+    cam_target=None,
+    cam_up=None,
+    material_mode="cd_matte",
+    double_sided=False,
+    wire_radius=0.0,
+    frame=1,
+    add_floor=True,
+    floor_y=None,
+    bg_top=(0.06, 0.075, 0.105),
+    bg_bot=(0.10, 0.12, 0.16),
+    floor_color=(0.085, 0.095, 0.125),
+    floor_grid=False,
+    key_intensity=2.35,
+    fill_intensity=0.62,
+    rim_intensity=1.05,
+    ambient_intensity=0.28,
+    exposure=1.05,
+):
+    mesh = _extract_sop_mesh(
+        sop_node, frame=frame, material_mode=material_mode,
+        double_sided=double_sided, wire_radius=wire_radius
+    )
+    if mesh is None:
+        raise RuntimeError(f"Пустая геометрия на ноде {sop_node.path()} (кадр {frame})")
+
+    P = mesh["P"]
+    tris = mesh["tris"]
+    Cd = mesh["Cd"]
+    rough_t = mesh["rough"]
+    metal_t = mesh["metal"]
+    coat_t = mesh["coat"]
+    fn = mesh["fn"]
+
+    bmin = P.min(axis=0)
+    bmax = P.max(axis=0)
+    center = 0.5 * (bmin + bmax) + np.array(look_offset, dtype=np.float32)
+    size = bmax - bmin
+    radius = float(max(np.linalg.norm(size) * 0.5, 0.15))
+
+    if floor_y is None:
+        floor_y = float(bmin[1]) - 0.002
+
+    up_vec = np.array(cam_up, dtype=np.float32) if cam_up is not None else np.array([0.0, 1.0, 0.0], dtype=np.float32)
+
+    if cam_pos is not None and cam_target is not None:
+        eye = np.array(cam_pos, dtype=np.float32)
+        target_pt = np.array(cam_target, dtype=np.float32)
+        dist = float(max(np.linalg.norm(target_pt - eye), 0.5))
+        cam_r, cam_u, cam_f = _look_at(eye, target_pt, up=up_vec)
+    else:
+        az = math.radians(cam_angles[0])
+        el = math.radians(cam_angles[1])
+        dist = radius * cam_dist_mult / math.tan(math.radians(fov_deg * 0.5)) * 0.52
+        eye = center + np.array([
+            dist * math.cos(el) * math.sin(az),
+            dist * math.sin(el),
+            dist * math.cos(el) * math.cos(az),
+        ], dtype=np.float32)
+        cam_r, cam_u, cam_f = _look_at(eye, center, up=up_vec)
+
+    W = res[0] * ssaa
+    H = res[1] * ssaa
+    tan_half_y = math.tan(math.radians(fov_deg * 0.5))
+    aspect = float(W) / float(H)
+    tan_half_x = tan_half_y * aspect
+
+    rel = P - eye
+    cx_p = rel @ cam_r
+    cy_p = rel @ cam_u
+    cz_p = rel @ cam_f
+
+    v0 = P[tris[:, 0]]
+    v1 = P[tris[:, 1]]
+    v2 = P[tris[:, 2]]
+
+    z0 = cz_p[tris[:, 0]]
+    z1 = cz_p[tris[:, 1]]
+    z2 = cz_p[tris[:, 2]]
+
+    near = max(0.01, dist * 0.01)
+    vis = (z0 > near) & (z1 > near) & (z2 > near)
+
+    tri_cent = (v0 + v1 + v2) * (1.0 / 3.0)
+    view_dir_t = eye - tri_cent
+    ndotv = np.sum(fn * view_dir_t, axis=1)
+    if double_sided:
+        flip = ndotv < 0.0
+        fn = np.where(flip[:, None], -fn, fn)
+    else:
+        vis &= (ndotv > -1e-5)
+
+    inv_z0 = 1.0 / np.maximum(z0, near)
+    inv_z1 = 1.0 / np.maximum(z1, near)
+    inv_z2 = 1.0 / np.maximum(z2, near)
+
+    sx0 = (cx_p[tris[:, 0]] * inv_z0 / tan_half_x * 0.5 + 0.5) * W
+    sy0 = (0.5 - cy_p[tris[:, 0]] * inv_z0 / tan_half_y * 0.5) * H
+    sx1 = (cx_p[tris[:, 1]] * inv_z1 / tan_half_x * 0.5 + 0.5) * W
+    sy1 = (0.5 - cy_p[tris[:, 1]] * inv_z1 / tan_half_y * 0.5) * H
+    sx2 = (cx_p[tris[:, 2]] * inv_z2 / tan_half_x * 0.5 + 0.5) * W
+    sy2 = (0.5 - cy_p[tris[:, 2]] * inv_z2 / tan_half_y * 0.5) * H
+
+    # Light orientation relative to camera view yaw
+    cam_yaw_deg = math.degrees(math.atan2(float(-cam_f[0]), float(-cam_f[2])))
+    light_base = cam_yaw_deg if cam_pos is not None else cam_angles[0]
+    key_az = math.radians(light_base + 42.0)
+    key_el = math.radians(52.0)
+    key_dir = np.array([
+        math.cos(key_el) * math.sin(key_az),
+        math.sin(key_el),
+        math.cos(key_el) * math.cos(key_az),
+    ], dtype=np.float32)
+    key_dir /= np.linalg.norm(key_dir)
+
+    sm_data = _rasterize_shadow_map(v0, v1, v2, key_dir, center, radius, sm_size=768)
+
+    zbuf = np.full((H, W), 1e9, dtype=np.float32)
+    tri_id = np.full((H, W), -1, dtype=np.int32)
+
+    minx = np.maximum(0, np.floor(np.minimum(np.minimum(sx0, sx1), sx2)).astype(np.int32))
+    maxx = np.minimum(W - 1, np.ceil(np.maximum(np.maximum(sx0, sx1), sx2)).astype(np.int32))
+    miny = np.maximum(0, np.floor(np.minimum(np.minimum(sy0, sy1), sy2)).astype(np.int32))
+    maxy = np.minimum(H - 1, np.ceil(np.maximum(np.maximum(sy0, sy1), sy2)).astype(np.int32))
+
+    area = (sx1 - sx0) * (sy2 - sy0) - (sy1 - sy0) * (sx2 - sx0)
+    vis &= (np.abs(area) > 1e-4) & (minx <= maxx) & (miny <= maxy)
+    idxs = np.nonzero(vis)[0]
+
+    for i in idxs:
+        ix0, ix1, iy0, iy1 = minx[i], maxx[i], miny[i], maxy[i]
+        ax, ay, iz_a = sx0[i], sy0[i], inv_z0[i]
+        bx, by, iz_b = sx1[i], sy1[i], inv_z1[i]
+        cx_i, cy_i, iz_c = sx2[i], sy2[i], inv_z2[i]
+        inv_a = 1.0 / area[i]
+
+        xs = np.arange(ix0, ix1 + 1, dtype=np.float32) + 0.5
+        ys = np.arange(iy0, iy1 + 1, dtype=np.float32) + 0.5
+        px = xs[None, :]
+        py = ys[:, None]
+
+        w0 = ((bx - px) * (cy_i - py) - (by - py) * (cx_i - px)) * inv_a
+        w1 = ((cx_i - px) * (ay - py) - (cy_i - py) * (ax - px)) * inv_a
+        w2 = 1.0 - w0 - w1
+        mask = (w0 >= -1e-4) & (w1 >= -1e-4) & (w2 >= -1e-4)
+        if not mask.any():
+            continue
+
+        inv_z = w0 * iz_a + w1 * iz_b + w2 * iz_c
+        z = 1.0 / np.maximum(inv_z, 1e-8)
+
+        sub_z = zbuf[iy0:iy1 + 1, ix0:ix1 + 1]
+        upd = mask & (z < sub_z)
+        if upd.any():
+            sub_z[upd] = z[upd]
+            tri_id[iy0:iy1 + 1, ix0:ix1 + 1][upd] = i
+
+    u_ndc = (np.arange(W, dtype=np.float32) + 0.5) / W * 2.0 - 1.0
+    v_ndc = 1.0 - (np.arange(H, dtype=np.float32) + 0.5) / H * 2.0
+    ug, vg = np.meshgrid(u_ndc, v_ndc)
+
+    ray_cam_x = ug * tan_half_x
+    ray_cam_y = vg * tan_half_y
+    ray_step = (
+        ray_cam_x[:, :, None] * cam_r[None, None, :]
+        + ray_cam_y[:, :, None] * cam_u[None, None, :]
+        + cam_f[None, None, :]
+    )
+    ray_norm = np.linalg.norm(ray_step, axis=2, keepdims=True)
+    ray_dir = ray_step / np.maximum(ray_norm, 1e-8)
+
+    t_bg = np.clip((vg + 1.0) * 0.5, 0.0, 1.0)[:, :, None]
+    bg_t = np.array(bg_top, dtype=np.float32)[None, None, :]
+    bg_b = np.array(bg_bot, dtype=np.float32)[None, None, :]
+    rad_vig = np.clip(1.0 - 0.24 * (ug ** 2 + vg ** 2), 0.65, 1.0)[:, :, None]
+    img = (bg_b * (1.0 - t_bg) + bg_t * t_bg) * rad_vig
+
+    hit_mesh = tri_id >= 0
+    if add_floor:
+        denom = ray_step[:, :, 1]
+        t_fl = np.where(denom < -1e-5, (floor_y - eye[1]) / np.minimum(denom, -1e-5), 1e9)
+        hit_fl = (~hit_mesh) & (t_fl > near) & (t_fl < radius * 16.0)
+        if hit_fl.any():
+            fl_pos = eye[None, :] + t_fl[hit_fl, None] * ray_step[hit_fl]
+            fl_dist = np.linalg.norm(fl_pos[:, [0, 2]] - center[[0, 2]], axis=1)
+            fade = np.exp(-((fl_dist / (radius * 4.8)) ** 2))
+
+            fl_sh = _sample_shadow_pcf(fl_pos, sm_data, bias=radius * 0.012)
+            fl_ao = 0.55 + 0.45 * np.clip(fl_dist / max(radius * 1.15, 0.1), 0.0, 1.0)
+
+            fl_albedo = np.array(floor_color, dtype=np.float32)[None, :]
+            if floor_grid:
+                g_step = max(0.25, round(radius * 0.35, 2))
+                gx = np.abs(((fl_pos[:, 0] / g_step) + 0.5) % 1.0 - 0.5)
+                gz = np.abs(((fl_pos[:, 2] / g_step) + 0.5) % 1.0 - 0.5)
+                line = ((gx < 0.015) | (gz < 0.015)).astype(np.float32)[:, None]
+                fl_albedo = fl_albedo * (1.0 - 0.25 * line) + np.array([[0.30, 0.33, 0.40]], dtype=np.float32) * (0.25 * line)
+
+            fl_lit = (
+                ambient_intensity * fl_ao[:, None] * np.array([[0.90, 0.94, 1.05]], dtype=np.float32)
+                + key_intensity * 0.35 * max(0.0, float(key_dir[1])) * (0.35 + 0.65 * fl_sh[:, None])
+            )
+            fl_col = fl_albedo * fl_lit
+            img[hit_fl] = img[hit_fl] * (1.0 - fade[:, None]) + fl_col * fade[:, None]
+
+    if hit_mesh.any():
+        ssao = _compute_ssao(zbuf, hit_mesh, radius_px=max(4, int(5 * ssaa)), strength=0.48)
+        tid = tri_id[hit_mesh]
+        z_m = zbuf[hit_mesh]
+        wpos = eye[None, :] + z_m[:, None] * ray_step[hit_mesh]
+        N = fn[tid]
+        V = -ray_dir[hit_mesh]
+        albedo = Cd[tid]
+        rough = rough_t[tid][:, None]
+        metal = metal_t[tid][:, None]
+        coat = coat_t[tid][:, None]
+        ao = ssao[hit_mesh][:, None]
+
+        sh = _sample_shadow_pcf(wpos, sm_data, bias=radius * 0.014)[:, None]
+
+        fill_az = math.radians(light_base - 62.0)
+        fill_el = math.radians(24.0)
+        fill_dir = np.array([
+            math.cos(fill_el) * math.sin(fill_az),
+            math.sin(fill_el),
+            math.cos(fill_el) * math.cos(fill_az),
+        ], dtype=np.float32)
+        fill_dir /= np.linalg.norm(fill_dir)
+
+        rim_az = math.radians(light_base + 158.0)
+        rim_el = math.radians(36.0)
+        rim_dir = np.array([
+            math.cos(rim_el) * math.sin(rim_az),
+            math.sin(rim_el),
+            math.cos(rim_el) * math.cos(rim_az),
+        ], dtype=np.float32)
+        rim_dir /= np.linalg.norm(rim_dir)
+
+        lights = [
+            (key_dir, np.array([1.0, 0.96, 0.90], dtype=np.float32) * key_intensity, sh),
+            (fill_dir, np.array([0.76, 0.88, 1.0], dtype=np.float32) * fill_intensity, 1.0),
+            (rim_dir, np.array([0.95, 0.98, 1.0], dtype=np.float32) * rim_intensity, 1.0),
+        ]
+
+        ndotv = np.clip(np.sum(N * V, axis=1, keepdims=True), 0.001, 1.0)
+        F0 = 0.04 * (1.0 - metal) + albedo * metal
+        fresnel = F0 + (1.0 - F0) * ((1.0 - ndotv) ** 5)
+
+        hemi = np.clip(N[:, 1:2] * 0.5 + 0.5, 0.0, 1.0)
+        sky_col = np.array([[0.74, 0.82, 0.98]], dtype=np.float32)
+        gnd_col = np.array([[0.18, 0.17, 0.21]], dtype=np.float32)
+        env_amb = (gnd_col * (1.0 - hemi) + sky_col * hemi) * ambient_intensity
+
+        R = 2.0 * ndotv * N - V
+        r_y = R[:, 1:2]
+        sb_band = np.exp(-((r_y - 0.58) / (0.16 + rough * 0.40)) ** 2)
+        sb_horz = np.exp(-((r_y + 0.08) / (0.12 + rough * 0.30)) ** 2) * 0.22
+        env_spec = (sky_col * (0.18 + 1.35 * sb_band) + gnd_col * (0.28 + sb_horz)) * (1.0 - rough * 0.55)
+
+        col = (albedo * (1.0 - metal) * env_amb + fresnel * env_spec * (0.32 + 0.58 * metal)) * ao
+
+        spec_pow = np.clip(2.0 / np.maximum(rough ** 2, 0.015) - 2.0, 4.0, 220.0)
+        spec_norm = (spec_pow + 8.0) / (8.0 * math.pi)
+        for Ldir, Lcol, Lsh in lights:
+            ndotl = np.clip(np.sum(N * Ldir[None, :], axis=1, keepdims=True), 0.0, 1.0)
+            Hvec = V + Ldir[None, :]
+            Hvec = Hvec / np.maximum(np.linalg.norm(Hvec, axis=1, keepdims=True), 1e-8)
+            ndoth = np.clip(np.sum(N * Hvec, axis=1, keepdims=True), 0.0, 1.0)
+
+            diff = albedo * (1.0 - metal) / math.pi
+            spec = fresnel * spec_norm * (ndoth ** spec_pow) * 0.65
+            if float(coat.max()) > 0.01:
+                cc_spec = coat * 0.14 * ((1.0 - ndotv) ** 3 + 0.25) * (ndoth ** 96.0) * 14.0
+                spec = spec + cc_spec
+
+            col += (diff + spec) * Lcol[None, :] * ndotl * Lsh
+
+        img[hit_mesh] = col
+
+    img = np.nan_to_num(img, nan=0.0, posinf=1.0, neginf=0.0)
+    img = _aces_tonemap(img * exposure)
+    img = np.power(np.clip(img, 0.0, 1.0), 1.0 / 2.2)
+    u8 = (img * 255.0 + 0.5).astype(np.uint8)
+
+    pil_img = Image.fromarray(u8, mode="RGB")
+    if ssaa > 1:
+        lanczos = getattr(Image, "Resampling", Image).LANCZOS
+        pil_img = pil_img.resize(res, lanczos)
+
+    os.makedirs(os.path.dirname(os.path.abspath(out_png)), exist_ok=True)
+    pil_img.save(out_png, "PNG", optimize=True)
+    return out_png
+
+
+def _load_font(size, bold=False):
+    candidates = (
+        ["C:/Windows/Fonts/segoeuib.ttf", "C:/Windows/Fonts/arialbd.ttf"]
+        if bold
+        else ["C:/Windows/Fonts/segoeui.ttf", "C:/Windows/Fonts/arial.ttf"]
+    )
+    for path in candidates:
+        if os.path.exists(path):
+            return ImageFont.truetype(path, size)
+    return ImageFont.load_default()
+
+
+def compose_showcase_grid(
+    panels,
+    out_png,
+    title=None,
+    subtitle=None,
+    cols=None,
+    bg_color=(16, 19, 25),
+    card_bg=(24, 28, 36),
+    border_color=(46, 54, 68),
+    accent_color=(98, 178, 255),
+    pad=24,
+    gap=18,
+):
+    """Compose 1..N rendered PNG panels into a sleek dark-studio showcase sheet with crisp titles."""
+    imgs = [Image.open(p["path"]).convert("RGB") for p in panels]
+    pw, ph = imgs[0].size
+    n = len(panels)
+    if cols is None:
+        cols = n if n <= 3 else 2
+    rows = int(math.ceil(n / float(cols)))
+
+    header_h = 0
+    if title:
+        header_h = 74 if subtitle else 50
+    label_h = 56 if any(p.get("sub") for p in panels) else 38
+
+    total_w = pad * 2 + cols * pw + (cols - 1) * gap
+    total_h = pad * 2 + header_h + rows * (ph + label_h) + (rows - 1) * gap
+
+    canvas = Image.new("RGB", (total_w, total_h), bg_color)
+    draw = ImageDraw.Draw(canvas)
+
+    f_title = _load_font(26, bold=True)
+    f_sub = _load_font(15, bold=False)
+    f_lbl = _load_font(17, bold=True)
+    f_lbl_sub = _load_font(13, bold=False)
+
+    if title:
+        draw.rectangle([pad, pad + 4, pad + 5, pad + (52 if subtitle else 30)], fill=accent_color)
+        draw.text((pad + 16, pad + 2), title, fill=(242, 246, 252), font=f_title)
+        if subtitle:
+            draw.text((pad + 16, pad + 36), subtitle, fill=(156, 168, 188), font=f_sub)
+
+    for idx, (p, im) in enumerate(zip(panels, imgs)):
+        r = idx // cols
+        c = idx % cols
+        row_items = min(cols, n - r * cols)
+        row_offset_x = ((cols - row_items) * (pw + gap)) // 2
+
+        x = pad + row_offset_x + c * (pw + gap)
+        y = pad + header_h + r * (ph + label_h + gap)
+
+        draw.rounded_rectangle(
+            [x - 1, y - 1, x + pw + 1, y + ph + label_h + 1],
+            radius=10, fill=card_bg, outline=border_color, width=1
+        )
+        canvas.paste(im, (x, y))
+
+        draw.line([x, y + ph, x + pw, y + ph], fill=border_color, width=1)
+        draw.text((x + 14, y + ph + 9), p["label"], fill=(238, 242, 248), font=f_lbl)
+        if p.get("sub"):
+            draw.text((x + 14, y + ph + 32), p["sub"], fill=(150, 164, 186), font=f_lbl_sub)
+
+    os.makedirs(os.path.dirname(os.path.abspath(out_png)), exist_ok=True)
+    canvas.save(out_png, "PNG", optimize=True)
+    return out_png

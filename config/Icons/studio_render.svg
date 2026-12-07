@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#242b38"/>
+      <stop offset="100%" stop-color="#141820"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#ff9a3c"/>
+      <stop offset="100%" stop-color="#e2621c"/>
+    </linearGradient>
+    <linearGradient id="lens" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#5ec8ff"/>
+      <stop offset="100%" stop-color="#1e64b4"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="56" height="56" rx="12" fill="url(#bg)" stroke="#3e4b61" stroke-width="2.5"/>
+  <!-- Camera body -->
+  <path d="M16 24 H23 L26 19 H38 L41 24 H48 C50.2 24 52 25.8 52 28 V44 C52 46.2 50.2 48 48 48 H16 C13.8 48 12 46.2 12 44 V28 C12 25.8 13.8 24 16 24 Z" fill="url(#accent)"/>
+  <!-- Lens outer ring -->
+  <circle cx="32" cy="36" r="10.5" fill="#18202c" stroke="#f6f8fc" stroke-width="2"/>
+  <!-- Lens glass -->
+  <circle cx="32" cy="36" r="6.8" fill="url(#lens)"/>
+  <!-- Specular glint -->
+  <circle cx="29.5" cy="33.5" r="2.1" fill="#ffffff" opacity="0.85"/>
+  <!-- Studio flash dot -->
+  <circle cx="45.5" cy="29.5" r="2.2" fill="#ffe9b5"/>
+</svg>

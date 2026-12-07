@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<shelfDocument>
+  <toolshelf name="studio_render_shelf" label="Studio Render">
+    <memberTool name="nodeforge_studio_render"/>
+  </toolshelf>
+
+  <tool name="nodeforge_studio_render" label="Studio Render" icon="studio_render.svg">
+    <helpText><![CDATA[Fast PBR studio preview renderer (soft shadows, SSAO, ACES tonemapping, viewport camera capture) directly from Houdini without Karma/Mantra.]]></helpText>
+    <script scriptType="python"><![CDATA[
+import os, sys, importlib
+import hou
+
+# Update this path to where you cloned houdini-studio-render
+script_dir = os.environ.get("STUDIO_RENDER_DIR", r"C:/Users/Yours/Dropbox/Antigravity/studio_render")
+if script_dir not in sys.path:
+    sys.path.insert(0, script_dir)
+
+try:
+    import studio_render
+    import shelf_studio_render
+    importlib.reload(studio_render)
+    importlib.reload(shelf_studio_render)
+    shelf_studio_render.run_shelf_tool()
+except Exception as e:
+    hou.ui.displayMessage(f"Error launching Studio Render:\n{e}", severity=hou.severityType.Error)
+]]></script>
+  </tool>
+</shelfDocument>
