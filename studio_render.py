@@ -766,8 +766,20 @@ def _draw_render_hud(
         parts2.append(f"Сцена: {scene_name}")
     line2 = "   •   ".join(parts2)
 
-    bb1 = draw.textbbox((0, 0), line1, font=f_main)
-    bb2 = draw.textbbox((0, 0), line2, font=f_sub)
+    def _safe_bbox(txt, fnt):
+        try:
+            return draw.textbbox((0, 0), txt, font=fnt)
+        except Exception:
+            if hasattr(draw, "textsize"):
+                w_t, h_t = draw.textsize(txt, font=fnt)
+                return (0, 0, w_t, h_t)
+            if hasattr(fnt, "getsize"):
+                w_t, h_t = fnt.getsize(txt)
+                return (0, 0, w_t, h_t)
+            return (0, 0, len(txt) * 8, 14)
+
+    bb1 = _safe_bbox(line1, f_main)
+    bb2 = _safe_bbox(line2, f_sub)
     tw = max(bb1[2] - bb1[0], bb2[2] - bb2[0])
     th1 = bb1[3] - bb1[1]
     th2 = bb2[3] - bb2[1]
@@ -1350,8 +1362,11 @@ def _load_font(size, bold=False):
             "C:/Windows/Fonts/segoeuib.ttf",
             "C:/Windows/Fonts/arialbd.ttf",
             "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
-            "/Library/Fonts/Arial Bold.ttf",
+            "/System/Library/Fonts/Supplemental/Verdana Bold.ttf",
+            "/System/Library/Fonts/SFNS.ttf",
+            "/System/Library/Fonts/HelveticaNeue.ttc",
             "/System/Library/Fonts/Helvetica.ttc",
+            "/Library/Fonts/Arial Bold.ttf",
             "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
         ]
         if bold
@@ -1359,14 +1374,20 @@ def _load_font(size, bold=False):
             "C:/Windows/Fonts/segoeui.ttf",
             "C:/Windows/Fonts/arial.ttf",
             "/System/Library/Fonts/Supplemental/Arial.ttf",
-            "/Library/Fonts/Arial.ttf",
+            "/System/Library/Fonts/Supplemental/Verdana.ttf",
+            "/System/Library/Fonts/SFNS.ttf",
+            "/System/Library/Fonts/Geneva.ttf",
+            "/System/Library/Fonts/HelveticaNeue.ttc",
             "/System/Library/Fonts/Helvetica.ttc",
+            "/Library/Fonts/Arial.ttf",
             "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         ]
     )
     for path in candidates:
         if os.path.exists(path):
             try:
+                if path.lower().endswith(".ttc"):
+                    return ImageFont.truetype(path, size, index=0)
                 return ImageFont.truetype(path, size)
             except Exception:
                 continue
