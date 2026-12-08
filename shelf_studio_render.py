@@ -336,6 +336,24 @@ class StudioRenderDialog(QtWidgets.QDialog):
         self.wire_spin.setToolTip("0 = только полигоны; > 0 = превращает линии/кривые в 3D-трубки указанного радиуса")
         form.addRow("Толщина линий (Wire):", self.wire_spin)
 
+        # Particle rendering mode & scale (POPs / FLIP / Points)
+        self.part_combo = QtWidgets.QComboBox()
+        self.part_combo.addItems([
+            "3D PBR-сферы (тени + свет)",
+            "Светящиеся искры (Glow + растяжка по v)",
+            "Скрыть частицы",
+        ])
+        self.part_combo.setToolTip("Рендер точек/частиц Houdini (POPs, FLIP, Scatter) с чтением pscale, Cd, Alpha и v.")
+        form.addRow("Частицы (POPs):", self.part_combo)
+
+        self.part_scale_spin = QtWidgets.QDoubleSpinBox()
+        self.part_scale_spin.setRange(0.05, 20.0)
+        self.part_scale_spin.setSingleStep(0.25)
+        self.part_scale_spin.setDecimals(2)
+        self.part_scale_spin.setValue(1.0)
+        self.part_scale_spin.setToolTip("Множитель размера частиц (pscale или авто-радиус).")
+        form.addRow("Масштаб частиц:", self.part_scale_spin)
+
         layout.addLayout(form)
 
         # Checkboxes
@@ -404,10 +422,13 @@ class StudioRenderDialog(QtWidgets.QDialog):
         mat_map = ["cd_matte", "cd_plastic", "gear_metal", "custom_pbr"]
         backend_map = ["auto", "gpu", "cpu"]
         light_map = ["auto", "scene", "hybrid", "studio"]
+        part_map = ["sphere", "glow", "off"]
         res = self._res_presets[self.res_combo.currentIndex()][1]
         mat_mode = mat_map[self.mat_combo.currentIndex()]
         backend_choice = backend_map[self.backend_combo.currentIndex()]
         light_choice = light_map[self.light_combo.currentIndex()]
+        part_choice = part_map[self.part_combo.currentIndex()]
+        part_scale = float(self.part_scale_spin.value())
         ssaa = 2 if self.ssaa_combo.currentIndex() == 0 else 1
         out_png = self.path_edit.text().strip() or _default_output_path(label)
 
@@ -448,18 +469,22 @@ class StudioRenderDialog(QtWidgets.QDialog):
                 lighting_mode=light_choice,
                 show_hud=self.chk_hud.isChecked(),
                 hud_filename=os.path.basename(out_png),
+                particle_style=part_choice,
+                particle_scale=part_scale,
             )
             dt = time.time() - t0
             used_be = studio_render.get_last_backend().upper()
             used_lt = studio_render.get_last_lighting()
             st = studio_render.get_last_stats()
             poly_txt = f"{st.get('polygons', 0):,}".replace(",", " ")
+            part_cnt = st.get("particles", 0)
+            part_txt = f" | {part_cnt:,} част.".replace(",", " ") if part_cnt > 0 else ""
             res_txt = f"{res[0]}×{res[1]}"
             self.status_lbl.setText(
-                f"Готово за {dt:.2f} с | {poly_txt} полиг. | {res_txt} [{used_be} | {used_lt}] → {out_png}"
+                f"Готово за {dt:.2f} с | {poly_txt} полиг.{part_txt} | {res_txt} [{used_be} | {used_lt}] → {out_png}"
             )
             hou.ui.setStatusMessage(
-                f"Studio Render [{used_be} | {used_lt}] {res_txt} ({poly_txt} полиг.) готов за {dt:.2f} с: {out_png}"
+                f"Studio Render [{used_be} | {used_lt}] {res_txt} ({poly_txt} полиг.{part_txt}) готов за {dt:.2f} с: {out_png}"
             )
             # Refresh next default filename so consecutive renders don't overwrite each other
             self.path_edit.setText(_default_output_path(label))

@@ -51,6 +51,7 @@ _LAST_LIGHTING = "studio"
 _LAST_STATS = {
     "polygons": 0,
     "triangles": 0,
+    "particles": 0,
     "render_time": 0.0,
     "res": (0, 0),
     "backend": "cpu",
@@ -307,8 +308,16 @@ def _eval_light_cpu(lt, wpos):
     return L, rad
 
 
-def _extract_sop_mesh(sop_node, frame=1, material_mode="cd_matte", double_sided=False, wire_radius=0.0):
-    """Cook a SOP node at `frame`, unpack & triangulate, and return NumPy mesh arrays."""
+def _extract_sop_mesh(
+    sop_node,
+    frame=1,
+    material_mode="cd_matte",
+    double_sided=False,
+    wire_radius=0.0,
+    particle_scale=1.0,
+    particle_style="sphere",
+):
+    """Cook a SOP node at `frame`, unpack & triangulate polygons AND extract loose POP/FLIP particles."""
     hou.setFrame(frame)
     sop_node.cook(force=True)
 
@@ -321,7 +330,85 @@ def _extract_sop_mesh(sop_node, frame=1, material_mode="cd_matte", double_sided=
 
         unpack = prep.createNode("unpack", "unpack_all")
         unpack.setInput(0, om)
-        unpack.parm("transfer_attributes").set("Cd N uv gear_id gear_layer pbr_rough pbr_metal pbr_coat")
+        unpack.parm("transfer_attributes").set("Cd N uv pscale Alpha v gear_id gear_layer pbr_rough pbr_metal pbr_coat")
+
+        # Extract loose/POP/FLIP/scatter particles (points not part of any polygon or curve)
+        particles = None
+        if (particle_style or "sphere").strip().lower() != "off":
+            part_wr = prep.createNode("attribwrangle", "keep_particles")
+            part_wr.setInput(0, unpack)
+            part_wr.parm("class").set(2)  # Points
+            part_wr.parm("snippet").set(
+                'int prs[] = pointprims(0, @ptnum);\n'
+                'int is_mesh_pt = 0;\n'
+                'foreach (int pr; prs) {\n'
+                '    if (primvertexcount(0, pr) >= 2) { is_mesh_pt = 1; break; }\n'
+                '}\n'
+                'if (is_mesh_pt) removepoint(0, @ptnum);\n'
+            )
+            part_wr.cook(force=True)
+            pgeo = part_wr.geometry()
+            n_parts = len(pgeo.points())
+            if n_parts > 0:
+                p_pos = np.nan_to_num(
+                    np.frombuffer(pgeo.pointFloatAttribValuesAsString("P"), dtype=np.float32).reshape(-1, 3).copy(),
+                    nan=0.0, posinf=0.0, neginf=0.0,
+                )
+                if pgeo.findPointAttrib("pscale") is not None:
+                    p_rad = np.nan_to_num(
+                        np.frombuffer(pgeo.pointFloatAttribValuesAsString("pscale"), dtype=np.float32).copy(),
+                        nan=0.02, posinf=0.5, neginf=0.002,
+                    )
+                    p_rad = np.maximum(p_rad, 1e-4)
+                else:
+                    p_diag = float(np.linalg.norm(p_pos.max(axis=0) - p_pos.min(axis=0))) if n_parts > 1 else 2.0
+                    auto_r = max(0.012, min(0.15, p_diag * 0.009))
+                    p_rad = np.full(n_parts, auto_r, dtype=np.float32)
+                p_rad = (p_rad * max(0.01, float(particle_scale))).astype(np.float32)
+
+                if pgeo.findPointAttrib("Cd") is not None:
+                    p_cd = np.nan_to_num(
+                        np.frombuffer(pgeo.pointFloatAttribValuesAsString("Cd"), dtype=np.float32).reshape(-1, 3).copy(),
+                        nan=0.8, posinf=1.0, neginf=0.0,
+                    )
+                else:
+                    def_col = (1.0, 0.58, 0.18) if (particle_style or "").lower() in ("glow", "sparks") else (0.28, 0.68, 0.96)
+                    p_cd = np.tile(np.array(def_col, dtype=np.float32), (n_parts, 1))
+                p_cd = np.power(np.clip(p_cd, 0.0, 1.0), 1.95).astype(np.float32)
+
+                if pgeo.findPointAttrib("Alpha") is not None:
+                    p_alpha = np.clip(np.nan_to_num(
+                        np.frombuffer(pgeo.pointFloatAttribValuesAsString("Alpha"), dtype=np.float32).copy(),
+                        nan=1.0, posinf=1.0, neginf=0.0,
+                    ), 0.0, 1.0).astype(np.float32)
+                else:
+                    p_alpha = np.ones(n_parts, dtype=np.float32)
+
+                if pgeo.findPointAttrib("v") is not None:
+                    p_vel = np.nan_to_num(
+                        np.frombuffer(pgeo.pointFloatAttribValuesAsString("v"), dtype=np.float32).reshape(-1, 3).copy(),
+                        nan=0.0, posinf=0.0, neginf=0.0,
+                    )
+                else:
+                    p_vel = np.zeros((n_parts, 3), dtype=np.float32)
+
+                if material_mode == "gear_metal":
+                    p_rough_v, p_metal_v, p_coat_v = 0.24, 0.88, 0.0
+                elif material_mode == "cd_plastic":
+                    p_rough_v, p_metal_v, p_coat_v = 0.22, 0.03, 0.65
+                else:
+                    p_rough_v, p_metal_v, p_coat_v = 0.35, 0.06, 0.25
+                p_rough = np.full(n_parts, p_rough_v, dtype=np.float32)
+                particles = {
+                    "pos": p_pos,
+                    "rad": p_rad,
+                    "cd": p_cd,
+                    "alpha": p_alpha,
+                    "vel": p_vel,
+                    "rough": p_rough,
+                    "metal": p_metal_v,
+                    "coat": p_coat_v,
+                }
 
         clean = prep.createNode("attribwrangle", "keep_polys")
         clean.setInput(0, unpack)
@@ -447,7 +534,22 @@ def _extract_sop_mesh(sop_node, frame=1, material_mode="cd_matte", double_sided=
         n_pts = len(geo.points())
         n_prims = len(geo.prims())
         if n_pts == 0 or n_prims == 0:
-            return None
+            if particles is None:
+                return None
+            return {
+                "P": np.zeros((0, 3), dtype=np.float32),
+                "tris": np.zeros((0, 3), dtype=np.int32),
+                "Cd": np.zeros((0, 3), dtype=np.float32),
+                "rough": np.zeros((0,), dtype=np.float32),
+                "metal": np.zeros((0,), dtype=np.float32),
+                "coat": np.zeros((0,), dtype=np.float32),
+                "fn": np.zeros((0, 3), dtype=np.float32),
+                "double_sided": double_sided,
+                "n_polys": 0,
+                "n_tris": 0,
+                "particles": particles,
+                "n_particles": int(particles["pos"].shape[0]),
+            }
 
         P = np.nan_to_num(
             np.frombuffer(geo.pointFloatAttribValuesAsString("P"), dtype=np.float32).reshape(-1, 3).copy(),
@@ -505,6 +607,8 @@ def _extract_sop_mesh(sop_node, frame=1, material_mode="cd_matte", double_sided=
             "double_sided": double_sided,
             "n_polys": int(n_source_polys),
             "n_tris": int(len(valid_tris)),
+            "particles": particles,
+            "n_particles": int(particles["pos"].shape[0]) if particles is not None else 0,
         }
     finally:
         prep.destroy()
@@ -671,6 +775,9 @@ def render_sop_studio(
     tile_pad=24,
     show_hud=False,
     hud_filename=None,
+    particle_style="sphere",
+    particle_scale=1.0,
+    particle_motion_stretch=0.04,
 ):
     """Render a Houdini SOP node into a studio-lit PBR PNG image.
 
@@ -719,6 +826,9 @@ def render_sop_studio(
             tile_pad=tile_pad,
             show_hud=show_hud,
             hud_filename=hud_filename,
+            particle_style=particle_style,
+            particle_scale=particle_scale,
+            particle_motion_stretch=particle_motion_stretch,
         )
 
 
@@ -736,8 +846,9 @@ def _draw_render_hud(
     backend_name,
     lighting_name,
     scene_name=None,
+    n_particles=0,
 ):
-    """Draw a sleek translucent render-info HUD badge (filename, polygons, render time) onto pil_img."""
+    """Draw a sleek translucent render-info HUD badge (filename, polygons/particles, render time) onto pil_img."""
     w, h = pil_img.size
     base = pil_img.convert("RGBA")
     overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
@@ -755,16 +866,20 @@ def _draw_render_hud(
 
     poly_str = _format_int_ru(n_polys)
     tri_str = _format_int_ru(n_tris)
+    part_str = _format_int_ru(n_particles)
 
     if is_ttf:
         res_tag = f"{res[0]}×{res[1]}"
         line1 = f"{disp_file}   •   {res_tag} [{be_tag}]"
-        if n_tris != n_polys:
-            poly_part = f"Полигоны: {poly_str} ({tri_str} тр.)"
-        else:
-            poly_part = f"Полигоны: {poly_str}"
-        time_part = f"Время: {render_sec:.2f} с"
-        parts2 = [poly_part, time_part]
+        parts2 = []
+        if n_polys > 0 or n_particles == 0:
+            if n_tris != n_polys:
+                parts2.append(f"Полигоны: {poly_str} ({tri_str} тр.)")
+            else:
+                parts2.append(f"Полигоны: {poly_str}")
+        if n_particles > 0:
+            parts2.append(f"Частицы: {part_str}")
+        parts2.append(f"Время: {render_sec:.2f} с")
         if scene_name:
             parts2.append(f"Сцена: {scene_name}")
         line2 = "   •   ".join(parts2)
@@ -772,12 +887,15 @@ def _draw_render_hud(
         # Pillow bitmap fallback font only supports latin-1 characters
         res_tag = f"{res[0]}x{res[1]}"
         line1 = f"{disp_file}  |  {res_tag} [{be_tag}]"
-        if n_tris != n_polys:
-            poly_part = f"Polys: {poly_str} ({tri_str} tris)"
-        else:
-            poly_part = f"Polys: {poly_str}"
-        time_part = f"Time: {render_sec:.2f}s"
-        parts2 = [poly_part, time_part]
+        parts2 = []
+        if n_polys > 0 or n_particles == 0:
+            if n_tris != n_polys:
+                parts2.append(f"Polys: {poly_str} ({tri_str} tris)")
+            else:
+                parts2.append(f"Polys: {poly_str}")
+        if n_particles > 0:
+            parts2.append(f"Particles: {part_str}")
+        parts2.append(f"Time: {render_sec:.2f}s")
         if scene_name:
             parts2.append(f"Scene: {scene_name}")
         line2 = "  |  ".join(parts2)
@@ -878,12 +996,16 @@ def _render_sop_studio_impl(
     tile_pad=24,
     show_hud=False,
     hud_filename=None,
+    particle_style="sphere",
+    particle_scale=1.0,
+    particle_motion_stretch=0.04,
 ):
     global _LAST_BACKEND, _LAST_LIGHTING, _LAST_STATS
     t_render_start = time.perf_counter()
     mesh = _extract_sop_mesh(
         sop_node, frame=frame, material_mode=material_mode,
-        double_sided=double_sided, wire_radius=wire_radius
+        double_sided=double_sided, wire_radius=wire_radius,
+        particle_scale=particle_scale, particle_style=particle_style,
     )
     if mesh is None:
         raise RuntimeError(f"Пустая геометрия на ноде {sop_node.path()} (кадр {frame})")
@@ -897,9 +1019,21 @@ def _render_sop_studio_impl(
     fn = mesh["fn"]
     n_polys = mesh.get("n_polys", len(tris))
     n_tris = mesh.get("n_tris", len(tris))
+    particles = mesh.get("particles")
+    n_particles = mesh.get("n_particles", 0)
 
-    bmin = P.min(axis=0)
-    bmax = P.max(axis=0)
+    bmins = []
+    bmaxs = []
+    if len(P) > 0:
+        bmins.append(P.min(axis=0))
+        bmaxs.append(P.max(axis=0))
+    if particles is not None and n_particles > 0:
+        pp = particles["pos"]
+        pr = particles["rad"][:, None]
+        bmins.append((pp - pr).min(axis=0))
+        bmaxs.append((pp + pr).max(axis=0))
+    bmin = np.min(np.stack(bmins, axis=0), axis=0)
+    bmax = np.max(np.stack(bmaxs, axis=0), axis=0)
     center = 0.5 * (bmin + bmax) + np.array(look_offset, dtype=np.float32)
     size = bmax - bmin
     radius = float(max(np.linalg.norm(size) * 0.5, 0.15))
@@ -1087,6 +1221,7 @@ def _render_sop_studio_impl(
         _LAST_STATS = {
             "polygons": int(n_polys),
             "triangles": int(n_tris),
+            "particles": int(n_particles),
             "render_time": float(elapsed),
             "res": (res_w, res_h),
             "backend": used_be,
@@ -1110,6 +1245,7 @@ def _render_sop_studio_impl(
                 backend_name=used_be,
                 lighting_name=_LAST_LIGHTING,
                 scene_name=hip_p or None,
+                n_particles=n_particles,
             )
         os.makedirs(os.path.dirname(os.path.abspath(out_png)), exist_ok=True)
         pil_img.save(out_png, "PNG", optimize=True)
@@ -1142,6 +1278,9 @@ def _render_sop_studio_impl(
                     exposure=exposure,
                     sm_size=int(shadow_res) if shadow_res is not None else (2048 if max(res_w, res_h) >= 2560 else 1536),
                     ndc_bounds=ndc_bounds,
+                    particles=particles,
+                    particle_style=particle_style,
+                    particle_motion_stretch=particle_motion_stretch,
                 )
                 _LAST_BACKEND = "gpu"
                 pil_img = Image.fromarray(u8, mode="RGB")
@@ -1163,6 +1302,42 @@ def _render_sop_studio_impl(
     # Fallback / Explicit Path: Vectorized CPU NumPy Software Renderer
     # -----------------------------------------------------------------
     _LAST_BACKEND = "cpu"
+    # If particles exist in CPU mode, convert them into compact 8-tri octahedra
+    if particles is not None and n_particles > 0 and (particle_style or "sphere").lower() != "off":
+        max_cpu_p = min(n_particles, 15000)
+        pp = particles["pos"][:max_cpu_p]
+        pr = particles["rad"][:max_cpu_p]
+        pc = particles["cd"][:max_cpu_p]
+        pro = particles["rough"][:max_cpu_p]
+        oct_v = np.array([
+            [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]
+        ], dtype=np.float32)
+        oct_f = np.array([
+            [0, 2, 4], [4, 2, 1], [1, 2, 5], [5, 2, 0],
+            [4, 3, 0], [1, 3, 4], [5, 3, 1], [0, 3, 5],
+        ], dtype=np.int32)
+        base_v = len(P)
+        p_verts = (pp[:, None, :] + oct_v[None, :, :] * pr[:, None, None]).reshape(-1, 3)
+        offs = (np.arange(max_cpu_p, dtype=np.int32) * 6 + base_v)[:, None, None]
+        p_tris = (oct_f[None, :, :] + offs).reshape(-1, 3)
+        pv0, pv1, pv2 = p_verts[p_tris[:, 0] - base_v], p_verts[p_tris[:, 1] - base_v], p_verts[p_tris[:, 2] - base_v]
+        p_fn = np.cross(pv1 - pv0, pv2 - pv0)
+        p_fn /= np.maximum(np.linalg.norm(p_fn, axis=1, keepdims=True), 1e-8)
+        p_cd_t = np.repeat(pc, 8, axis=0)
+        p_r_t = np.repeat(pro, 8)
+        p_m_t = np.full(max_cpu_p * 8, float(particles.get("metal", 0.05)), dtype=np.float32)
+        p_c_t = np.full(max_cpu_p * 8, float(particles.get("coat", 0.35)), dtype=np.float32)
+        if len(P) > 0:
+            P = np.concatenate([P, p_verts], axis=0)
+            tris = np.concatenate([tris, p_tris], axis=0)
+            Cd = np.concatenate([Cd, p_cd_t], axis=0)
+            rough_t = np.concatenate([rough_t, p_r_t], axis=0)
+            metal_t = np.concatenate([metal_t, p_m_t], axis=0)
+            coat_t = np.concatenate([coat_t, p_c_t], axis=0)
+            fn = np.concatenate([fn, p_fn], axis=0)
+        else:
+            P, tris, Cd, rough_t, metal_t, coat_t, fn = p_verts, p_tris, p_cd_t, p_r_t, p_m_t, p_c_t, p_fn
+
     rel = P - eye
     cx_p = rel @ cam_r
     cy_p = rel @ cam_u

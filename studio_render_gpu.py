@@ -401,6 +401,301 @@ void main() {
 """
 
 
+# ----------------------------------------------------------------------
+# GPU Particle Shaders (Instanced Analytical 3D Ray-Spheres + Glow Sparks)
+# ----------------------------------------------------------------------
+_PART_SHADOW_VERT = r"""
+#version 330 core
+layout(location = 0) in vec4 in_pos_rad;   // xyz = center, w = radius
+
+uniform vec3 u_sm_eye;
+uniform vec3 u_sm_r;
+uniform vec3 u_sm_u;
+uniform vec3 u_sm_f;
+uniform float u_sm_inv_ext;
+uniform float u_sm_zfar;
+
+out vec2 v_uv;
+out float v_lz;
+out float v_rad;
+
+void main() {
+    const vec2 corners[6] = vec2[6](
+        vec2(-1.0, -1.0), vec2( 1.0, -1.0), vec2( 1.0,  1.0),
+        vec2(-1.0, -1.0), vec2( 1.0,  1.0), vec2(-1.0,  1.0)
+    );
+    vec2 c = corners[gl_VertexID];
+    float rad = max(in_pos_rad.w, 1e-4);
+    vec3 wpos = in_pos_rad.xyz + (u_sm_r * c.x + u_sm_u * c.y) * rad;
+    vec3 d = wpos - u_sm_eye;
+    float lx = dot(d, u_sm_r) * u_sm_inv_ext;
+    float ly = dot(d, u_sm_u) * u_sm_inv_ext;
+    float lz = dot(d, u_sm_f);
+    float ndc_z = (lz / u_sm_zfar) * 2.0 - 1.0;
+
+    v_uv = c;
+    v_lz = lz;
+    v_rad = rad;
+    gl_Position = vec4(lx, ly, ndc_z, 1.0);
+}
+"""
+
+_PART_SHADOW_FRAG = r"""
+#version 330 core
+in vec2 v_uv;
+in float v_lz;
+in float v_rad;
+
+uniform float u_sm_zfar;
+
+void main() {
+    float r2 = dot(v_uv, v_uv);
+    if (r2 > 1.0) discard;
+    float dz = sqrt(max(0.0, 1.0 - r2)) * v_rad;
+    float lz_hit = max(0.0, v_lz - dz);
+    gl_FragDepth = clamp(lz_hit / u_sm_zfar, 0.0, 1.0);
+}
+"""
+
+_PART_GBUF_VERT = r"""
+#version 330 core
+layout(location = 0) in vec4 in_pos_rad;   // xyz = center, w = radius
+layout(location = 1) in vec4 in_col_alpha; // rgb = linear albedo, a = alpha
+layout(location = 2) in vec4 in_vel_rough; // xyz = velocity, w = rough
+
+uniform vec3 u_eye;
+uniform vec3 u_cam_r;
+uniform vec3 u_cam_u;
+uniform vec3 u_cam_f;
+uniform float u_tan_x;
+uniform float u_tan_y;
+uniform float u_near;
+uniform float u_far;
+uniform vec4 u_tile_xform;
+
+out vec3 v_center;
+out float v_rad;
+out vec3 v_col;
+out float v_rough;
+out vec3 v_ray_dir;
+
+void main() {
+    const vec2 corners[6] = vec2[6](
+        vec2(-1.0, -1.0), vec2( 1.0, -1.0), vec2( 1.0,  1.0),
+        vec2(-1.0, -1.0), vec2( 1.0,  1.0), vec2(-1.0,  1.0)
+    );
+    vec2 c = corners[gl_VertexID];
+    vec3 ctr = in_pos_rad.xyz;
+    float rad = max(in_pos_rad.w, 1e-4);
+
+    // Build billboard slightly forward of sphere center and padded for perspective silhouette
+    vec3 to_c = ctr - u_eye;
+    float cz_c = dot(to_c, u_cam_f);
+    float d_c = max(length(to_c), rad * 1.05);
+    vec3 view_dir = to_c / d_c;
+    vec3 right_b = normalize(cross(view_dir, u_cam_u));
+    if (length(cross(view_dir, u_cam_u)) < 1e-4) right_b = u_cam_r;
+    vec3 up_b = normalize(cross(right_b, view_dir));
+
+    // Inflate billboard so perspective rays always cover full sphere silhouette
+    float pad = rad * 1.25;
+    vec3 wpos = ctr - view_dir * (rad * 0.5) + (right_b * c.x + up_b * c.y) * pad;
+
+    vec3 rel = wpos - u_eye;
+    float cx = dot(rel, u_cam_r);
+    float cy = dot(rel, u_cam_u);
+    float cz = max(dot(rel, u_cam_f), u_near * 0.5);
+
+    float A = (u_far + u_near) / (u_far - u_near);
+    float B = (-2.0 * u_far * u_near) / (u_far - u_near);
+
+    v_center = ctr;
+    v_rad = rad;
+    v_col = in_col_alpha.rgb;
+    v_rough = in_vel_rough.w;
+    v_ray_dir = rel;
+
+    if (cz_c + rad <= u_near) {
+        gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    } else {
+        float px = (cx / u_tan_x) * u_tile_xform.x + cz * u_tile_xform.y;
+        float py = (cy / u_tan_y) * u_tile_xform.z + cz * u_tile_xform.w;
+        gl_Position = vec4(px, py, A * cz + B, cz);
+    }
+}
+"""
+
+_PART_GBUF_FRAG = r"""
+#version 330 core
+in vec3 v_center;
+in float v_rad;
+in vec3 v_col;
+in float v_rough;
+in vec3 v_ray_dir;
+
+uniform vec3 u_eye;
+uniform vec3 u_cam_f;
+uniform float u_near;
+uniform float u_far;
+uniform float u_part_metal;
+uniform float u_part_coat;
+
+layout(location = 0) out vec4 out_albedo_rough;
+layout(location = 1) out vec4 out_nrm_metal;
+layout(location = 2) out vec4 out_depth_coat_hit;
+
+void main() {
+    vec3 rd = normalize(v_ray_dir);
+    vec3 oc = u_eye - v_center;
+    float b = dot(oc, rd);
+    float c = dot(oc, oc) - v_rad * v_rad;
+    float disc = b * b - c;
+    if (disc < 0.0) discard;
+
+    float t = -b - sqrt(disc);
+    if (t <= 0.0) discard;
+    vec3 hit_pos = u_eye + rd * t;
+    float z_hit = dot(hit_pos - u_eye, u_cam_f);
+    if (z_hit <= u_near) discard;
+
+    vec3 N = normalize(hit_pos - v_center);
+    float A = (u_far + u_near) / (u_far - u_near);
+    float B = (-2.0 * u_far * u_near) / (u_far - u_near);
+    float ndc_z = (A * z_hit + B) / z_hit;
+    gl_FragDepth = clamp(ndc_z * 0.5 + 0.5, 0.0, 1.0);
+
+    out_albedo_rough = vec4(v_col, v_rough);
+    out_nrm_metal = vec4(N, u_part_metal);
+    out_depth_coat_hit = vec4(z_hit, u_part_coat, 1.0, 1.0);
+}
+"""
+
+_PART_GLOW_VERT = r"""
+#version 330 core
+layout(location = 0) in vec4 in_pos_rad;   // xyz = center, w = radius
+layout(location = 1) in vec4 in_col_alpha; // rgb = linear color, a = alpha
+layout(location = 2) in vec4 in_vel_rough; // xyz = velocity, w = rough
+
+uniform vec3 u_eye;
+uniform vec3 u_cam_r;
+uniform vec3 u_cam_u;
+uniform vec3 u_cam_f;
+uniform float u_tan_x;
+uniform float u_tan_y;
+uniform float u_near;
+uniform float u_far;
+uniform vec4 u_tile_xform;
+uniform float u_motion_stretch;
+
+out vec2 v_uv;
+out vec3 v_col;
+out float v_alpha;
+out float v_lin_z;
+out float v_rad;
+
+void main() {
+    const vec2 corners[6] = vec2[6](
+        vec2(-1.0, -1.0), vec2( 1.0, -1.0), vec2( 1.0,  1.0),
+        vec2(-1.0, -1.0), vec2( 1.0,  1.0), vec2(-1.0,  1.0)
+    );
+    vec2 c = corners[gl_VertexID];
+    vec3 ctr = in_pos_rad.xyz;
+    float rad = max(in_pos_rad.w, 1e-4) * 1.65;
+    vec3 vel = in_vel_rough.xyz;
+
+    // Project velocity onto camera plane for crisp motion-stretched sparks
+    float vx = dot(vel, u_cam_r);
+    float vy = dot(vel, u_cam_u);
+    vec2 v2 = vec2(vx, vy);
+    float vlen = length(v2);
+
+    vec3 axis_x = u_cam_r;
+    vec3 axis_y = u_cam_u;
+    float half_w = rad;
+    float half_h = rad;
+
+    if (vlen > 1e-4 && u_motion_stretch > 1e-5) {
+        vec2 vd = v2 / vlen;
+        axis_x = u_cam_r * vd.x + u_cam_u * vd.y;
+        axis_y = -u_cam_r * vd.y + u_cam_u * vd.x;
+        half_w = rad + min(vlen * u_motion_stretch, rad * 10.0);
+    }
+
+    vec3 wpos = ctr + axis_x * (c.x * half_w) + axis_y * (c.y * half_h);
+    vec3 rel = wpos - u_eye;
+    float cx = dot(rel, u_cam_r);
+    float cy = dot(rel, u_cam_u);
+    float cz = dot(rel, u_cam_f);
+
+    float A = (u_far + u_near) / (u_far - u_near);
+    float B = (-2.0 * u_far * u_near) / (u_far - u_near);
+
+    v_uv = c;
+    v_col = in_col_alpha.rgb;
+    v_alpha = clamp(in_col_alpha.a, 0.0, 1.0);
+    v_lin_z = dot(ctr - u_eye, u_cam_f);
+    v_rad = rad;
+
+    if (cz <= u_near) {
+        gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    } else {
+        float px = (cx / u_tan_x) * u_tile_xform.x + cz * u_tile_xform.y;
+        float py = (cy / u_tan_y) * u_tile_xform.z + cz * u_tile_xform.w;
+        gl_Position = vec4(px, py, A * cz + B, cz);
+    }
+}
+"""
+
+_PART_GLOW_FRAG = r"""
+#version 330 core
+in vec2 v_uv;
+in vec3 v_col;
+in float v_alpha;
+in float v_lin_z;
+in float v_rad;
+
+uniform sampler2D u_tex_depth_coat_hit;
+uniform vec2 u_res;
+uniform float u_exposure;
+
+out vec4 frag_color;
+
+vec3 aces_tonemap(vec3 rgb) {
+    vec3 x = max(rgb, vec3(0.0));
+    vec3 mapped = (x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14);
+    return clamp(mapped, vec3(0.0), vec3(1.0));
+}
+
+void main() {
+    float r2 = dot(v_uv, v_uv);
+    if (r2 > 1.0) discard;
+
+    // Depth test against opaque G-Buffer with soft contact fade
+    vec2 suv = gl_FragCoord.xy / u_res;
+    vec4 g_d = texture(u_tex_depth_coat_hit, suv);
+    float depth_vis = 1.0;
+    if (g_d.z > 0.5) {
+        float scene_z = g_d.x;
+        float dz = scene_z - (v_lin_z - v_rad * 0.35);
+        if (dz <= 0.0) discard;
+        depth_vis = clamp(dz / max(v_rad * 0.85, 0.01), 0.0, 1.0);
+    }
+
+    float core = exp(-r2 * 9.0) * 0.70;
+    float halo = exp(-r2 * 2.8) * 0.22;
+    float edge_fade = smoothstep(1.0, 0.40, r2);
+    float intensity = (core + halo) * edge_fade * v_alpha * depth_vis;
+    if (intensity <= 0.002) discard;
+
+    // Saturated colored halo + warm hot core without early white blowout
+    vec3 lin = (v_col * (1.25 * halo + 1.85 * core) + vec3(1.0, 0.94, 0.82) * (core * core * 0.75)) * u_exposure;
+    vec3 tone = pow(aces_tonemap(lin), vec3(1.0 / 2.2));
+    // Additive blend: luminous sparks layer cleanly onto scene
+    frag_color = vec4(tone * intensity, 0.0);
+}
+"""
+
+
 def _compile_shader(GL, src, shader_type):
     sh = GL.glCreateShader(shader_type)
     GL.glShaderSource(sh, src)
@@ -497,11 +792,16 @@ class _GPUStudioContext:
             self.prog_shadow = _link_program(GL, _SHADOW_VERT, _SHADOW_FRAG)
             self.prog_gbuf = _link_program(GL, _GBUF_VERT, _GBUF_FRAG)
             self.prog_deferred = _link_program(GL, _DEFERRED_VERT, _DEFERRED_FRAG)
+            self.prog_part_shadow = _link_program(GL, _PART_SHADOW_VERT, _PART_SHADOW_FRAG)
+            self.prog_part_gbuf = _link_program(GL, _PART_GBUF_VERT, _PART_GBUF_FRAG)
+            self.prog_part_glow = _link_program(GL, _PART_GLOW_VERT, _PART_GLOW_FRAG)
 
             # Empty VAO for fullscreen triangle pass
             self.fs_vao = int(GL.glGenVertexArrays(1))
             self.mesh_vao = int(GL.glGenVertexArrays(1))
             self.mesh_vbo = int(GL.glGenBuffers(1))
+            self.part_vao = int(GL.glGenVertexArrays(1))
+            self.part_vbo = int(GL.glGenBuffers(1))
 
             # Cached FBO state (reallocated lazily when dimensions change)
             self._sm_size = 0
@@ -623,6 +923,9 @@ class _GPUStudioContext:
         exposure,
         sm_size=1536,
         ndc_bounds=(-1.0, 1.0, -1.0, 1.0),
+        particles=None,
+        particle_style="sphere",
+        particle_motion_stretch=0.04,
     ):
         GL = self.GL
         prev_ctx = self.QtGui.QOpenGLContext.currentContext()
@@ -636,25 +939,55 @@ class _GPUStudioContext:
 
             # Build flat-shaded interleaved VBO: (N_tris * 3, 12) float32
             # [pos.xyz, nrm.xyz, albedo.rgb, rough, metal, coat]
-            n_tris = int(tris.shape[0])
+            n_tris = int(tris.shape[0]) if tris is not None else 0
             n_verts = n_tris * 3
-            vdata = np.empty((n_tris, 3, 12), dtype=np.float32)
-            vdata[:, :, 0:3] = P[tris]
-            vdata[:, :, 3:6] = fn[:, None, :]
-            vdata[:, :, 6:9] = Cd[:, None, :]
-            vdata[:, :, 9] = rough_t[:, None]
-            vdata[:, :, 10] = metal_t[:, None]
-            vdata[:, :, 11] = coat_t[:, None]
-            vdata_flat = np.ascontiguousarray(vdata.reshape(n_verts, 12), dtype=np.float32)
+            if n_tris > 0:
+                vdata = np.empty((n_tris, 3, 12), dtype=np.float32)
+                vdata[:, :, 0:3] = P[tris]
+                vdata[:, :, 3:6] = fn[:, None, :]
+                vdata[:, :, 6:9] = Cd[:, None, :]
+                vdata[:, :, 9] = rough_t[:, None]
+                vdata[:, :, 10] = metal_t[:, None]
+                vdata[:, :, 11] = coat_t[:, None]
+                vdata_flat = np.ascontiguousarray(vdata.reshape(n_verts, 12), dtype=np.float32)
 
-            GL.glBindVertexArray(self.mesh_vao)
-            GL.glBindBuffer(GL.GL_ARRAY_BUFFER, self.mesh_vbo)
-            GL.glBufferData(GL.GL_ARRAY_BUFFER, vdata_flat.nbytes, vdata_flat, GL.GL_STREAM_DRAW)
+                GL.glBindVertexArray(self.mesh_vao)
+                GL.glBindBuffer(GL.GL_ARRAY_BUFFER, self.mesh_vbo)
+                GL.glBufferData(GL.GL_ARRAY_BUFFER, vdata_flat.nbytes, vdata_flat, GL.GL_STREAM_DRAW)
 
-            stride = 12 * 4
-            for loc, offset_floats in ((0, 0), (1, 3), (2, 6), (3, 9)):
-                GL.glEnableVertexAttribArray(loc)
-                GL.glVertexAttribPointer(loc, 3, GL.GL_FLOAT, GL.GL_FALSE, stride, ctypes.c_void_p(offset_floats * 4))
+                stride = 12 * 4
+                for loc, offset_floats in ((0, 0), (1, 3), (2, 6), (3, 9)):
+                    GL.glEnableVertexAttribArray(loc)
+                    GL.glVertexAttribPointer(loc, 3, GL.GL_FLOAT, GL.GL_FALSE, stride, ctypes.c_void_p(offset_floats * 4))
+
+            # Upload instanced particle buffer if present
+            p_style = (particle_style or "sphere").strip().lower()
+            n_parts = 0
+            part_metal = 0.05
+            part_coat = 0.35
+            if particles is not None and p_style != "off":
+                p_pos = particles.get("pos")
+                if p_pos is not None and len(p_pos) > 0:
+                    n_parts = int(p_pos.shape[0])
+                    pdata = np.empty((n_parts, 12), dtype=np.float32)
+                    pdata[:, 0:3] = p_pos
+                    pdata[:, 3] = particles["rad"]
+                    pdata[:, 4:7] = particles["cd"]
+                    pdata[:, 7] = particles["alpha"]
+                    pdata[:, 8:11] = particles["vel"]
+                    pdata[:, 11] = particles["rough"]
+                    part_metal = float(particles.get("metal", 0.05))
+                    part_coat = float(particles.get("coat", 0.35))
+                    pdata_flat = np.ascontiguousarray(pdata, dtype=np.float32)
+
+                    GL.glBindVertexArray(self.part_vao)
+                    GL.glBindBuffer(GL.GL_ARRAY_BUFFER, self.part_vbo)
+                    GL.glBufferData(GL.GL_ARRAY_BUFFER, pdata_flat.nbytes, pdata_flat, GL.GL_STREAM_DRAW)
+                    pstride = 12 * 4
+                    for loc, offset_floats in ((0, 0), (1, 4), (2, 8)):
+                        GL.glEnableVertexAttribArray(loc)
+                        GL.glVertexAttribPointer(loc, 4, GL.GL_FLOAT, GL.GL_FALSE, pstride, ctypes.c_void_p(offset_floats * 4))
+                        GL.glVertexAttribDivisor(loc, 1)
 
             # Shadow map orthographic camera basis (driven by primary shadow-casting light)
             ld = shadow_dir / max(float(np.linalg.norm(shadow_dir)), 1e-8)
@@ -682,15 +1015,28 @@ class _GPUStudioContext:
                 GL.glClearDepth(1.0)
                 GL.glClear(GL.GL_DEPTH_BUFFER_BIT)
 
-                GL.glUseProgram(self.prog_shadow)
-                GL.glUniform3f(GL.glGetUniformLocation(self.prog_shadow, "u_sm_eye"), float(sm_eye[0]), float(sm_eye[1]), float(sm_eye[2]))
-                GL.glUniform3f(GL.glGetUniformLocation(self.prog_shadow, "u_sm_r"), float(sm_r[0]), float(sm_r[1]), float(sm_r[2]))
-                GL.glUniform3f(GL.glGetUniformLocation(self.prog_shadow, "u_sm_u"), float(sm_u[0]), float(sm_u[1]), float(sm_u[2]))
-                GL.glUniform3f(GL.glGetUniformLocation(self.prog_shadow, "u_sm_f"), float(sm_f[0]), float(sm_f[1]), float(sm_f[2]))
-                GL.glUniform1f(GL.glGetUniformLocation(self.prog_shadow, "u_sm_inv_ext"), sm_inv_ext)
-                GL.glUniform1f(GL.glGetUniformLocation(self.prog_shadow, "u_sm_zfar"), sm_zfar)
+                if n_tris > 0:
+                    GL.glBindVertexArray(self.mesh_vao)
+                    GL.glUseProgram(self.prog_shadow)
+                    GL.glUniform3f(GL.glGetUniformLocation(self.prog_shadow, "u_sm_eye"), float(sm_eye[0]), float(sm_eye[1]), float(sm_eye[2]))
+                    GL.glUniform3f(GL.glGetUniformLocation(self.prog_shadow, "u_sm_r"), float(sm_r[0]), float(sm_r[1]), float(sm_r[2]))
+                    GL.glUniform3f(GL.glGetUniformLocation(self.prog_shadow, "u_sm_u"), float(sm_u[0]), float(sm_u[1]), float(sm_u[2]))
+                    GL.glUniform3f(GL.glGetUniformLocation(self.prog_shadow, "u_sm_f"), float(sm_f[0]), float(sm_f[1]), float(sm_f[2]))
+                    GL.glUniform1f(GL.glGetUniformLocation(self.prog_shadow, "u_sm_inv_ext"), sm_inv_ext)
+                    GL.glUniform1f(GL.glGetUniformLocation(self.prog_shadow, "u_sm_zfar"), sm_zfar)
+                    GL.glDrawArrays(GL.GL_TRIANGLES, 0, n_verts)
 
-                GL.glDrawArrays(GL.GL_TRIANGLES, 0, n_verts)
+                if n_parts > 0 and p_style == "sphere":
+                    GL.glBindVertexArray(self.part_vao)
+                    ps = self.prog_part_shadow
+                    GL.glUseProgram(ps)
+                    GL.glUniform3f(GL.glGetUniformLocation(ps, "u_sm_eye"), float(sm_eye[0]), float(sm_eye[1]), float(sm_eye[2]))
+                    GL.glUniform3f(GL.glGetUniformLocation(ps, "u_sm_r"), float(sm_r[0]), float(sm_r[1]), float(sm_r[2]))
+                    GL.glUniform3f(GL.glGetUniformLocation(ps, "u_sm_u"), float(sm_u[0]), float(sm_u[1]), float(sm_u[2]))
+                    GL.glUniform3f(GL.glGetUniformLocation(ps, "u_sm_f"), float(sm_f[0]), float(sm_f[1]), float(sm_f[2]))
+                    GL.glUniform1f(GL.glGetUniformLocation(ps, "u_sm_inv_ext"), sm_inv_ext)
+                    GL.glUniform1f(GL.glGetUniformLocation(ps, "u_sm_zfar"), sm_zfar)
+                    GL.glDrawArraysInstanced(GL.GL_TRIANGLES, 0, 6, n_parts)
 
             # ----------------------------------------------------------
             # PASS 2: Perspective Camera G-Buffer (MRT)
@@ -702,6 +1048,7 @@ class _GPUStudioContext:
             GL.glEnable(GL.GL_DEPTH_TEST)
             GL.glDepthFunc(GL.GL_LESS)
             GL.glDisable(GL.GL_CULL_FACE)
+            GL.glDisable(GL.GL_BLEND)
             GL.glClearColor(0.0, 0.0, 0.0, 0.0)
             GL.glClearDepth(1.0)
             GL.glClear(GL.GL_COLOR_BUFFER_BIT | GL.GL_DEPTH_BUFFER_BIT)
@@ -714,19 +1061,37 @@ class _GPUStudioContext:
             v_scale = 2.0 / v_span
             v_bias = -(v_max + v_min) / v_span
 
-            GL.glUseProgram(self.prog_gbuf)
-            GL.glUniform3f(GL.glGetUniformLocation(self.prog_gbuf, "u_eye"), float(eye[0]), float(eye[1]), float(eye[2]))
-            GL.glUniform3f(GL.glGetUniformLocation(self.prog_gbuf, "u_cam_r"), float(cam_r[0]), float(cam_r[1]), float(cam_r[2]))
-            GL.glUniform3f(GL.glGetUniformLocation(self.prog_gbuf, "u_cam_u"), float(cam_u[0]), float(cam_u[1]), float(cam_u[2]))
-            GL.glUniform3f(GL.glGetUniformLocation(self.prog_gbuf, "u_cam_f"), float(cam_f[0]), float(cam_f[1]), float(cam_f[2]))
-            GL.glUniform1f(GL.glGetUniformLocation(self.prog_gbuf, "u_tan_x"), float(tan_half_x))
-            GL.glUniform1f(GL.glGetUniformLocation(self.prog_gbuf, "u_tan_y"), float(tan_half_y))
-            GL.glUniform1f(GL.glGetUniformLocation(self.prog_gbuf, "u_near"), float(near))
-            GL.glUniform1f(GL.glGetUniformLocation(self.prog_gbuf, "u_far"), far_clip)
-            GL.glUniform4f(GL.glGetUniformLocation(self.prog_gbuf, "u_tile_xform"), u_scale, u_bias, v_scale, v_bias)
-            GL.glUniform1i(GL.glGetUniformLocation(self.prog_gbuf, "u_double_sided"), 1 if double_sided else 0)
+            if n_tris > 0:
+                GL.glBindVertexArray(self.mesh_vao)
+                GL.glUseProgram(self.prog_gbuf)
+                GL.glUniform3f(GL.glGetUniformLocation(self.prog_gbuf, "u_eye"), float(eye[0]), float(eye[1]), float(eye[2]))
+                GL.glUniform3f(GL.glGetUniformLocation(self.prog_gbuf, "u_cam_r"), float(cam_r[0]), float(cam_r[1]), float(cam_r[2]))
+                GL.glUniform3f(GL.glGetUniformLocation(self.prog_gbuf, "u_cam_u"), float(cam_u[0]), float(cam_u[1]), float(cam_u[2]))
+                GL.glUniform3f(GL.glGetUniformLocation(self.prog_gbuf, "u_cam_f"), float(cam_f[0]), float(cam_f[1]), float(cam_f[2]))
+                GL.glUniform1f(GL.glGetUniformLocation(self.prog_gbuf, "u_tan_x"), float(tan_half_x))
+                GL.glUniform1f(GL.glGetUniformLocation(self.prog_gbuf, "u_tan_y"), float(tan_half_y))
+                GL.glUniform1f(GL.glGetUniformLocation(self.prog_gbuf, "u_near"), float(near))
+                GL.glUniform1f(GL.glGetUniformLocation(self.prog_gbuf, "u_far"), far_clip)
+                GL.glUniform4f(GL.glGetUniformLocation(self.prog_gbuf, "u_tile_xform"), u_scale, u_bias, v_scale, v_bias)
+                GL.glUniform1i(GL.glGetUniformLocation(self.prog_gbuf, "u_double_sided"), 1 if double_sided else 0)
+                GL.glDrawArrays(GL.GL_TRIANGLES, 0, n_verts)
 
-            GL.glDrawArrays(GL.GL_TRIANGLES, 0, n_verts)
+            if n_parts > 0 and p_style == "sphere":
+                GL.glBindVertexArray(self.part_vao)
+                pg = self.prog_part_gbuf
+                GL.glUseProgram(pg)
+                GL.glUniform3f(GL.glGetUniformLocation(pg, "u_eye"), float(eye[0]), float(eye[1]), float(eye[2]))
+                GL.glUniform3f(GL.glGetUniformLocation(pg, "u_cam_r"), float(cam_r[0]), float(cam_r[1]), float(cam_r[2]))
+                GL.glUniform3f(GL.glGetUniformLocation(pg, "u_cam_u"), float(cam_u[0]), float(cam_u[1]), float(cam_u[2]))
+                GL.glUniform3f(GL.glGetUniformLocation(pg, "u_cam_f"), float(cam_f[0]), float(cam_f[1]), float(cam_f[2]))
+                GL.glUniform1f(GL.glGetUniformLocation(pg, "u_tan_x"), float(tan_half_x))
+                GL.glUniform1f(GL.glGetUniformLocation(pg, "u_tan_y"), float(tan_half_y))
+                GL.glUniform1f(GL.glGetUniformLocation(pg, "u_near"), float(near))
+                GL.glUniform1f(GL.glGetUniformLocation(pg, "u_far"), far_clip)
+                GL.glUniform4f(GL.glGetUniformLocation(pg, "u_tile_xform"), u_scale, u_bias, v_scale, v_bias)
+                GL.glUniform1f(GL.glGetUniformLocation(pg, "u_part_metal"), part_metal)
+                GL.glUniform1f(GL.glGetUniformLocation(pg, "u_part_coat"), part_coat)
+                GL.glDrawArraysInstanced(GL.GL_TRIANGLES, 0, 6, n_parts)
 
             # ----------------------------------------------------------
             # PASS 3: Fullscreen Deferred PBR + Floor + PCF + SSAO + ACES
@@ -813,6 +1178,34 @@ class _GPUStudioContext:
 
             GL.glBindVertexArray(self.fs_vao)
             GL.glDrawArrays(GL.GL_TRIANGLES, 0, 3)
+
+            # ----------------------------------------------------------
+            # PASS 4: Optional Glowing / Velocity-Stretched Spark Sprites
+            # ----------------------------------------------------------
+            if n_parts > 0 and p_style in ("glow", "sparks"):
+                GL.glEnable(GL.GL_BLEND)
+                GL.glBlendFunc(GL.GL_ONE, GL.GL_ONE)
+                GL.glDisable(GL.GL_DEPTH_TEST)
+                GL.glBindVertexArray(self.part_vao)
+                pl = self.prog_part_glow
+                GL.glUseProgram(pl)
+                GL.glActiveTexture(GL.GL_TEXTURE0)
+                GL.glBindTexture(GL.GL_TEXTURE_2D, self._gbuf_tex_dch)
+                GL.glUniform1i(GL.glGetUniformLocation(pl, "u_tex_depth_coat_hit"), 0)
+                GL.glUniform2f(GL.glGetUniformLocation(pl, "u_res"), float(W), float(H))
+                GL.glUniform3f(GL.glGetUniformLocation(pl, "u_eye"), float(eye[0]), float(eye[1]), float(eye[2]))
+                GL.glUniform3f(GL.glGetUniformLocation(pl, "u_cam_r"), float(cam_r[0]), float(cam_r[1]), float(cam_r[2]))
+                GL.glUniform3f(GL.glGetUniformLocation(pl, "u_cam_u"), float(cam_u[0]), float(cam_u[1]), float(cam_u[2]))
+                GL.glUniform3f(GL.glGetUniformLocation(pl, "u_cam_f"), float(cam_f[0]), float(cam_f[1]), float(cam_f[2]))
+                GL.glUniform1f(GL.glGetUniformLocation(pl, "u_tan_x"), float(tan_half_x))
+                GL.glUniform1f(GL.glGetUniformLocation(pl, "u_tan_y"), float(tan_half_y))
+                GL.glUniform1f(GL.glGetUniformLocation(pl, "u_near"), float(near))
+                GL.glUniform1f(GL.glGetUniformLocation(pl, "u_far"), far_clip)
+                GL.glUniform4f(GL.glGetUniformLocation(pl, "u_tile_xform"), u_scale, u_bias, v_scale, v_bias)
+                GL.glUniform1f(GL.glGetUniformLocation(pl, "u_motion_stretch"), float(particle_motion_stretch))
+                GL.glUniform1f(GL.glGetUniformLocation(pl, "u_exposure"), float(exposure))
+                GL.glDrawArraysInstanced(GL.GL_TRIANGLES, 0, 6, n_parts)
+                GL.glDisable(GL.GL_BLEND)
 
             # Readback RGB8 buffer
             GL.glPixelStorei(GL.GL_PACK_ALIGNMENT, 1)
