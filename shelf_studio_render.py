@@ -57,18 +57,24 @@ def _get_active_viewport_camera():
             pass
         target = eye + fwd * dist
 
-        # Vertical FOV from focal/aperture if camera attached, else default Houdini ~45 deg vertical
-        fov_deg = 42.0
+        # Exact vertical FOV from attached camera OR Houdini's viewport defaultCamera()
+        fov_deg = 29.5  # True Houdini default 50mm/41.42mm vertical FOV at 16:9
         try:
+            res_vp = vp.resolutionInPixels()
+            aspect = float(res_vp[0]) / max(1.0, float(res_vp[1]))
             cam = vp.camera()
             if cam is not None and cam.parm("focal") and cam.parm("aperture"):
                 focal = float(cam.parm("focal").eval())
                 aper = float(cam.parm("aperture").eval())
-                # Aspect ratio of viewport
-                res_vp = vp.resolutionInPixels()
-                aspect = float(res_vp[0]) / max(1.0, float(res_vp[1]))
                 vert_aper = aper / max(0.1, aspect)
                 fov_deg = math.degrees(2.0 * math.atan(vert_aper / max(0.1, 2.0 * focal)))
+            else:
+                dcam = vp.defaultCamera()
+                if dcam is not None:
+                    focal = float(dcam.focalLength())
+                    aper = float(dcam.aperture())
+                    vert_aper = aper / max(0.1, aspect)
+                    fov_deg = math.degrees(2.0 * math.atan(vert_aper / max(0.1, 2.0 * focal)))
         except Exception:
             pass
 
@@ -82,49 +88,74 @@ def _get_active_viewport_camera():
         return None
 
 
-def _collect_render_target():
+def _gather_visible_obj_geos(container=None):
+    """Recursively collect all visible geometry-bearing OBJ nodes under `/obj` (including inside subnets)."""
+    if container is None:
+        container = hou.node("/obj")
+    if container is None:
+        return []
+    found = []
+    for n in container.children():
+        if n.name().startswith("tmp_studio_render") or n.name().startswith("tmp_render_prep"):
+            continue
+        try:
+            if not n.isDisplayFlagSet():
+                continue
+        except Exception:
+            continue
+        tname = n.type().name()
+        if tname == "subnet":
+            found.extend(_gather_visible_obj_geos(n))
+            continue
+        try:
+            disp = n.renderNode() if hasattr(n, "renderNode") and n.renderNode() is not None else (
+                n.displayNode() if hasattr(n, "displayNode") else None
+            )
+        except Exception:
+            disp = None
+        if disp is not None:
+            found.append(n)
+    return found
+
+
+def _collect_render_target(scope="visible"):
     """
-    Determine which geometry to render:
-      - Selected SOP node -> return (sop_node, None, label)
-      - Selected OBJ node(s) -> create temporary merge geo in /obj and return (merge_sop, temp_geo, label)
-      - Current SOP network's display node -> return (display_sop, None, label)
-      - All visible /obj geometry nodes -> temporary merge geo and return (merge_sop, temp_geo, label)
+    Determine which geometry to render based on `scope`:
+      - "visible": if inside a SOP network -> current SOP display node;
+                   at /obj -> ALL visible geometry objects in the scene!
+      - "selected": only currently selected SOP or OBJ node(s) (falls back to visible if nothing selected).
     """
-    sel = hou.selectedNodes()
-    if sel:
+    sel = list(hou.selectedNodes())
+    pane = hou.ui.paneTabOfType(hou.paneTabType.NetworkEditor) if hou.isUIAvailable() else None
+    pwd = pane.pwd() if pane is not None else hou.node("/obj")
+
+    if scope == "selected" and sel:
         first = sel[0]
         if first.type().category() == hou.sopNodeTypeCategory():
             return first, None, first.name()
-        obj_geos = [n for n in sel if n.type().category() == hou.objNodeTypeCategory() and n.displayNode() is not None]
+        obj_geos = []
+        for n in sel:
+            if n.type().category() != hou.objNodeTypeCategory():
+                continue
+            if n.type().name() == "subnet":
+                obj_geos.extend(_gather_visible_obj_geos(n))
+            elif hasattr(n, "displayNode") and n.displayNode() is not None:
+                obj_geos.append(n)
         if obj_geos:
-            return _make_temp_merge(obj_geos), None, (obj_geos[0].name() if len(obj_geos) == 1 else f"scene_{len(obj_geos)}_objs")
+            lbl = obj_geos[0].name() if len(obj_geos) == 1 else f"selected_{len(obj_geos)}_objs"
+            return _make_temp_merge(obj_geos), None, lbl
 
-    pane = hou.ui.paneTabOfType(hou.paneTabType.NetworkEditor) if hou.isUIAvailable() else None
-    if pane is not None:
-        pwd = pane.pwd()
-        if pwd.childTypeCategory() == hou.sopNodeTypeCategory():
-            disp = pwd.displayNode()
-            if disp is not None:
-                return disp, None, pwd.name()
+    # Inside a SOP network -> render selected SOP (if scope=="selected") or display SOP
+    if pwd is not None and pwd.childTypeCategory() == hou.sopNodeTypeCategory():
+        disp = pwd.displayNode()
+        if disp is not None:
+            return disp, None, pwd.name()
 
-    # Fallback: all visible geometry objects in /obj
-    obj = hou.node("/obj")
-    vis_geos = [
-        n for n in obj.children()
-        if n.type().name() in ("geo", "building_generator", "madcat_step_rig", "missile_turret_system")
-        and n.isDisplayFlagSet()
-        and n.displayNode() is not None
-        and not n.name().startswith("tmp_studio_render")
-    ]
-    if not vis_geos:
-        # Try any /obj child with a displayNode
-        vis_geos = [
-            n for n in obj.children()
-            if n.isDisplayFlagSet() and hasattr(n, "displayNode") and n.displayNode() is not None
-            and not n.name().startswith("tmp_studio_render")
-        ]
+    # All visible geometry objects in /obj
+    vis_geos = _gather_visible_obj_geos(hou.node("/obj"))
     if vis_geos:
-        return _make_temp_merge(vis_geos), None, "scene"
+        lbl = vis_geos[0].name() if len(vis_geos) == 1 else f"scene_{len(vis_geos)}_objs"
+        return _make_temp_merge(vis_geos), None, lbl
     return None, None, ""
 
 
@@ -133,14 +164,20 @@ def _make_temp_merge(obj_nodes):
     obj = hou.node("/obj")
     tmp = obj.createNode("geo", "tmp_studio_render_merge")
     merge = tmp.createNode("merge", "merge_all")
-    for idx, onode in enumerate(obj_nodes):
-        disp = onode.displayNode()
+    in_idx = 0
+    for onode in obj_nodes:
+        disp = None
+        try:
+            disp = onode.displayNode()
+        except Exception:
+            disp = None
         if disp is None:
             continue
-        om = tmp.createNode("object_merge", f"in_{idx}")
+        om = tmp.createNode("object_merge", f"in_{in_idx}")
         om.parm("objpath1").set(disp.path())
         om.parm("xformtype").set(1)  # Into This Object (world coordinates!)
-        merge.setInput(idx, om)
+        merge.setInput(in_idx, om)
+        in_idx += 1
     return merge
 
 
@@ -196,6 +233,23 @@ class StudioRenderDialog(QtWidgets.QDialog):
 
         form = QtWidgets.QFormLayout()
         form.setSpacing(8)
+
+        # Render scope (All visible scene vs Selected only — with live object counts!)
+        n_vis = len(_gather_visible_obj_geos(hou.node("/obj")))
+        sel_nodes = list(hou.selectedNodes())
+        n_sel = len(sel_nodes)
+        self.scope_combo = QtWidgets.QComboBox()
+        self.scope_combo.addItems([
+            f"Вся видимая сцена ({n_vis} объ.)",
+            f"Только выделенное ({n_sel} нод)",
+        ])
+        # Default to Selected ONLY if user is inside a SOP network with a SOP selected;
+        # at /obj default to ALL visible objects so nothing on screen is silently skipped!
+        if sel_nodes and sel_nodes[0].type().category() == hou.sopNodeTypeCategory():
+            self.scope_combo.setCurrentIndex(1)
+        else:
+            self.scope_combo.setCurrentIndex(0)
+        form.addRow("Объекты:", self.scope_combo)
 
         # Render backend
         self.backend_combo = QtWidgets.QComboBox()
@@ -301,7 +355,8 @@ class StudioRenderDialog(QtWidgets.QDialog):
             self.path_edit.setText(fname)
 
     def _do_render(self):
-        target_sop, _, label = _collect_render_target()
+        scope = "visible" if self.scope_combo.currentIndex() == 0 else "selected"
+        target_sop, _, label = _collect_render_target(scope=scope)
         if target_sop is None:
             hou.ui.displayMessage(
                 "Не найдена геометрия для рендера.\nВыделите SOP/OBJ ноду или включите отображение геометрии в сцене.",

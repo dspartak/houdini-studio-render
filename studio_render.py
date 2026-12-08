@@ -515,7 +515,7 @@ def _render_sop_studio_impl(
     tan_half_y = math.tan(math.radians(fov_deg * 0.5))
     aspect = float(W) / float(H)
     tan_half_x = tan_half_y * aspect
-    near = max(0.01, dist * 0.01)
+    near = max(0.02, min(dist * 0.005, 0.4))
 
     # 3-Point Studio Light Directions relative to camera view yaw
     cam_yaw_deg = math.degrees(math.atan2(float(-cam_f[0]), float(-cam_f[2])))
