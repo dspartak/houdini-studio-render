@@ -750,21 +750,39 @@ def _draw_render_hud(
     f_sub = _load_font(f_sub_sz, bold=False)
 
     disp_file = os.path.basename(filename) if filename else "render.png"
-    res_tag = f"{res[0]}×{res[1]}"
     be_tag = (backend_name or "cpu").upper()
+    is_ttf = hasattr(f_main, "path") or isinstance(f_main, getattr(ImageFont, "FreeTypeFont", tuple()))
 
-    line1 = f"{disp_file}   •   {res_tag} [{be_tag}]"
     poly_str = _format_int_ru(n_polys)
     tri_str = _format_int_ru(n_tris)
-    if n_tris != n_polys:
-        poly_part = f"Полигоны: {poly_str} ({tri_str} тр.)"
+
+    if is_ttf:
+        res_tag = f"{res[0]}×{res[1]}"
+        line1 = f"{disp_file}   •   {res_tag} [{be_tag}]"
+        if n_tris != n_polys:
+            poly_part = f"Полигоны: {poly_str} ({tri_str} тр.)"
+        else:
+            poly_part = f"Полигоны: {poly_str}"
+        time_part = f"Время: {render_sec:.2f} с"
+        parts2 = [poly_part, time_part]
+        if scene_name:
+            parts2.append(f"Сцена: {scene_name}")
+        line2 = "   •   ".join(parts2)
     else:
-        poly_part = f"Полигоны: {poly_str}"
-    time_part = f"Время: {render_sec:.2f} с"
-    parts2 = [poly_part, time_part]
-    if scene_name:
-        parts2.append(f"Сцена: {scene_name}")
-    line2 = "   •   ".join(parts2)
+        # Pillow bitmap fallback font only supports latin-1 characters
+        res_tag = f"{res[0]}x{res[1]}"
+        line1 = f"{disp_file}  |  {res_tag} [{be_tag}]"
+        if n_tris != n_polys:
+            poly_part = f"Polys: {poly_str} ({tri_str} tris)"
+        else:
+            poly_part = f"Polys: {poly_str}"
+        time_part = f"Time: {render_sec:.2f}s"
+        parts2 = [poly_part, time_part]
+        if scene_name:
+            parts2.append(f"Scene: {scene_name}")
+        line2 = "  |  ".join(parts2)
+        line1 = line1.encode("latin-1", "replace").decode("latin-1")
+        line2 = line2.encode("latin-1", "replace").decode("latin-1")
 
     def _safe_bbox(txt, fnt):
         try:
