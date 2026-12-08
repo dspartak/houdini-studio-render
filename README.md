@@ -23,6 +23,12 @@
 
 *Слева: 35 000 частиц в режиме **3D PBR-сферы** (аналитический ray-sphere impostor в OpenGL 3.3 Core — бесконечная гладкость без полигонов, реальные тени и SSAO; 100 000 частиц рендерятся за **0.49 с**). Справа: **Светящиеся искры (Glow)** с растяжкой по вектору скорости `v` и перекрытием 3D-геометрией за **0.15 с**.*
 
+### 🔥 Аппаратный рендер объёмов — дым и огонь (Pyro / OpenVDB)
+
+![Houdini Pyro Volumes Showcase](preview/volumes_showcase.png)
+
+*GPU Volumetric Raymarching на 3D-текстуре (`GL_TEXTURE_3D` `GL_RG16F`): самозатенение клубов дыма (Beer–Lambert + multi-scatter), перекрытие с 3D-геометрией по Z-буферу и blackbody-огонь по полям `density` + `flame`/`heat`/`temperature` — всё вместе со светящимися искрами за **0.14–0.35 с** на Quadro RTX 3000.*
+
 ## Возможности
 - **Аппаратное GPU-ускорение (`backend="auto" | "gpu" | "cpu"`)** — 3-проходный deferred PBR пайплайн на OpenGL 3.3 Core (Shadow Map `1536×1536` → MRT G-Buffer → полноэкранный PBR + PCF + SSAO + ACES) с безопасным сохранением/восстановлением контекста Houdini и прозрачным откатом на CPU NumPy при отсутствии GPU.
 - **Родные источники света Houdini (`lighting_mode="auto" | "scene" | "hybrid" | "studio"`)** — автоматически считывает до 16 активных нод света из `/obj` (включая вложенные `subnet`): `hlight::2.0` (`Point`, `Spot` с `coneangle`/`conedelta`, `Distant`, `Sun`, `Grid`/`Disk`/`Sphere` Area), `envlight` и `ambient` с учётом `light_color`, `light_intensity`, `light_exposure`, затухания (`atten_type`) и теней от главного света.
@@ -35,6 +41,7 @@
   - `gear_metal` — латунь/сталь с металлическими бликами (по `gear_id`/`gear_layer`);
   - `custom_pbr` — чтение примитивных атрибутов `Cd`, `pbr_rough`, `pbr_metal`, `pbr_coat`.
 - **Студийное качество**: точный перспективный Z-буфер, мягкие 3×3 PCF-тени (Shadow Map), Screen-Space Ambient Occlusion (SSAO), 3-точечный свет, студийный пол с сеткой и затуханием к горизонту, ACES Filmic tone mapping и сглаживание 2× SSAA.
+- **Аппаратный рендер объёмов (`volume_mode="auto" | "thick_smoke" | "fire" | "light_mist" | "off"`)** — GPU Volumetric Raymarching для Houdini Volume и OpenVDB (`density`, `flame`, `heat`, `temperature`) с самозатенением от главного света, внутренним свечением огня (blackbody) и точным перекрытием с полигонами и полом.
 - **Аппаратный рендер частиц (`particle_style="sphere" | "glow" | "off"`, `particle_scale`)** — нативная поддержка точек **POPs / FLIP / Scatter** с чтением `pscale`, `Cd`, `Alpha` и `v`: аналитические 3D PBR-сферы с тенями и SSAO (100 000+ частиц за `0.49 с`) или светящиеся искры с растяжкой по вектору скорости `v` и корректным перекрытием геометрией.
 - **Разрешения кадра вплоть до 4K (`3840×2160` UHD и `4096×2160` DCI)** — 11 готовых пресетов (`720p`, `README`, `HD+`, `Full HD`, `2K QHD`, `4K UHD`, `4K DCI`, `800×800`, `1080×1080`, `2048×2048`, `1080×1920 9:16`) с автоматическим повышением карты теней до `2048×2048` на 2K/4K и проверкой `GL_MAX_TEXTURE_SIZE`.
 - **Инфо-плашка на рендере (`show_hud=True`)** — опциональная аккуратная полупрозрачная HUD-плашка в углу кадра: название файла, разрешение и движок (`GPU`/`CPU`), точное количество полигонов/треугольников, время рендера и имя `.hip`-сцены.

@@ -52,6 +52,7 @@ _LAST_STATS = {
     "polygons": 0,
     "triangles": 0,
     "particles": 0,
+    "volume_res": None,
     "render_time": 0.0,
     "res": (0, 0),
     "backend": "cpu",
@@ -308,6 +309,137 @@ def _eval_light_cpu(lt, wpos):
     return L, rad
 
 
+def _extract_volume_data(prep, unpack_node, max_dim=160):
+    """Extract Houdini Volume / OpenVDB density + fire/flame emission grids into a GPU-ready 3D RG array."""
+    unpack_node.cook(force=True)
+    ugeo = unpack_node.geometry()
+    vol_prims = []
+    has_name = ugeo.findPrimAttrib("name") is not None
+    has_vdb = False
+    for idx, pr in enumerate(ugeo.prims()):
+        if isinstance(pr, (hou.VDB, hou.Volume)):
+            pname = str(pr.attribValue("name")).strip().lower() if has_name else ""
+            if isinstance(pr, hou.VDB):
+                has_vdb = True
+            vol_prims.append((idx, pname, pr))
+    if not vol_prims:
+        return None
+
+    # Convert OpenVDB grids to dense Houdini Volumes if needed
+    if has_vdb:
+        only_vol = prep.createNode("blast", "only_volumes")
+        only_vol.setInput(0, unpack_node)
+        only_vol.parm("group").set(" ".join(str(i) for i, _, _ in vol_prims))
+        only_vol.parm("grouptype").set(4)  # Primitives
+        only_vol.parm("negate").set(1)     # Delete non-selected
+        conv = prep.createNode("convertvdb", "vdb_to_dense_vol")
+        conv.setInput(0, only_vol)
+        conv.parm("conversion").set("volume")
+        conv.cook(force=True)
+        vgeo = conv.geometry()
+    else:
+        vgeo = ugeo
+
+    v_has_name = vgeo.findPrimAttrib("name") is not None
+    dense_vols = []
+    for pr in vgeo.prims():
+        if isinstance(pr, hou.Volume):
+            pname = str(pr.attribValue("name")).strip().lower() if v_has_name else ""
+            # Skip vector components (e.g. vel.x) unless no scalar density exists
+            if pname.startswith("vel") or pname.startswith("rest") or pname.startswith("collision"):
+                continue
+            dense_vols.append((pname, pr))
+    if not dense_vols:
+        return None
+
+    emit_priority = ("flame", "fire", "heat", "burn", "temperature", "emit", "emission")
+    dens_priority = ("density", "fog", "smoke", "cloud")
+
+    dens_pr = None
+    emit_pr = None
+    for target in dens_priority:
+        for pname, pr in dense_vols:
+            if pname == target:
+                dens_pr = pr
+                break
+        if dens_pr is not None:
+            break
+    for target in emit_priority:
+        for pname, pr in dense_vols:
+            if pname == target:
+                emit_pr = pr
+                break
+        if emit_pr is not None:
+            break
+    if dens_pr is None and emit_pr is None:
+        # Fallback: first scalar volume is treated as density
+        dens_pr = dense_vols[0][1]
+
+    master_pr = dens_pr if dens_pr is not None else emit_pr
+    rx, ry, rz = [int(v) for v in master_pr.resolution()]
+    if rx <= 0 or ry <= 0 or rz <= 0:
+        return None
+
+    bb = master_pr.boundingBox()
+    bmin = np.array([bb.minvec()[0], bb.minvec()[1], bb.minvec()[2]], dtype=np.float32)
+    bmax = np.array([bb.maxvec()[0], bb.maxvec()[1], bb.maxvec()[2]], dtype=np.float32)
+
+    def _read_vol(pr_obj):
+        vx, vy, vz = [int(v) for v in pr_obj.resolution()]
+        arr = np.frombuffer(pr_obj.allVoxelsAsString(), dtype=np.float32).reshape(vz, vy, vx).copy()
+        return np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
+
+    if dens_pr is not None:
+        dens_arr = np.maximum(_read_vol(dens_pr), 0.0)
+    else:
+        dens_arr = np.zeros((rz, ry, rx), dtype=np.float32)
+
+    if emit_pr is not None:
+        e_raw = np.maximum(_read_vol(emit_pr), 0.0)
+        erx, ery, erz = [int(v) for v in emit_pr.resolution()]
+        ebb = emit_pr.boundingBox()
+        ebmin = np.array([ebb.minvec()[0], ebb.minvec()[1], ebb.minvec()[2]], dtype=np.float32)
+        ebmax = np.array([ebb.maxvec()[0], ebb.maxvec()[1], ebb.maxvec()[2]], dtype=np.float32)
+        if (erx, ery, erz) == (rx, ry, rz) and np.allclose(ebmin, bmin, atol=1e-3) and np.allclose(ebmax, bmax, atol=1e-3):
+            emit_arr = e_raw
+        else:
+            # Align emission volume into master density grid world coordinates
+            xs = bmin[0] + (np.arange(rx, dtype=np.float32) + 0.5) / rx * (bmax[0] - bmin[0])
+            ys = bmin[1] + (np.arange(ry, dtype=np.float32) + 0.5) / ry * (bmax[1] - bmin[1])
+            zs = bmin[2] + (np.arange(rz, dtype=np.float32) + 0.5) / rz * (bmax[2] - bmin[2])
+            ix = np.floor((xs - ebmin[0]) / max(float(ebmax[0] - ebmin[0]), 1e-6) * erx).astype(np.int32)
+            iy = np.floor((ys - ebmin[1]) / max(float(ebmax[1] - ebmin[1]), 1e-6) * ery).astype(np.int32)
+            iz = np.floor((zs - ebmin[2]) / max(float(ebmax[2] - ebmin[2]), 1e-6) * erz).astype(np.int32)
+            vx_ok = (ix >= 0) & (ix < erx)
+            vy_ok = (iy >= 0) & (iy < ery)
+            vz_ok = (iz >= 0) & (iz < erz)
+            ix_c = np.clip(ix, 0, erx - 1)
+            iy_c = np.clip(iy, 0, ery - 1)
+            iz_c = np.clip(iz, 0, erz - 1)
+            emit_arr = e_raw[np.ix_(iz_c, iy_c, ix_c)]
+            mask = vz_ok[:, None, None] & vy_ok[None, :, None] & vx_ok[None, None, :]
+            emit_arr = np.where(mask, emit_arr, 0.0).astype(np.float32)
+    else:
+        emit_arr = np.zeros((rz, ry, rx), dtype=np.float32)
+
+    # Downsample cleanly if volume exceeds max_dim on any axis
+    m = max(rx, ry, rz)
+    if m > max_dim:
+        stride = int(math.ceil(float(m) / float(max_dim)))
+        dens_arr = dens_arr[::stride, ::stride, ::stride]
+        emit_arr = emit_arr[::stride, ::stride, ::stride]
+        rz, ry, rx = [int(v) for v in dens_arr.shape]
+
+    data_rg = np.ascontiguousarray(np.stack([dens_arr, emit_arr], axis=-1), dtype=np.float32)
+    return {
+        "data_rg": data_rg,
+        "bmin": bmin,
+        "bmax": bmax,
+        "res": (rx, ry, rz),
+        "has_emission": bool(emit_pr is not None),
+    }
+
+
 def _extract_sop_mesh(
     sop_node,
     frame=1,
@@ -316,8 +448,9 @@ def _extract_sop_mesh(
     wire_radius=0.0,
     particle_scale=1.0,
     particle_style="sphere",
+    enable_volumes=True,
 ):
-    """Cook a SOP node at `frame`, unpack & triangulate polygons AND extract loose POP/FLIP particles."""
+    """Cook a SOP node at `frame`, unpack & triangulate polygons AND extract loose POP/FLIP particles + Volumes."""
     hou.setFrame(frame)
     sop_node.cook(force=True)
 
@@ -332,6 +465,9 @@ def _extract_sop_mesh(
         unpack.setInput(0, om)
         unpack.parm("transfer_attributes").set("Cd N uv pscale Alpha v gear_id gear_layer pbr_rough pbr_metal pbr_coat")
 
+        # Extract Pyro / OpenVDB Volumes (density + flame/heat/temperature)
+        volume = _extract_volume_data(prep, unpack) if enable_volumes else None
+
         # Extract loose/POP/FLIP/scatter particles (points not part of any polygon or curve)
         particles = None
         if (particle_style or "sphere").strip().lower() != "off":
@@ -342,7 +478,11 @@ def _extract_sop_mesh(
                 'int prs[] = pointprims(0, @ptnum);\n'
                 'int is_mesh_pt = 0;\n'
                 'foreach (int pr; prs) {\n'
-                '    if (primvertexcount(0, pr) >= 2) { is_mesh_pt = 1; break; }\n'
+                '    string tname = primintrinsic(0, "typename", pr);\n'
+                '    if (primvertexcount(0, pr) >= 2 || tname == "Volume" || tname == "VDB" || tname == "PackedGeometry" || tname == "PackedFragment") {\n'
+                '        is_mesh_pt = 1;\n'
+                '        break;\n'
+                '    }\n'
                 '}\n'
                 'if (is_mesh_pt) removepoint(0, @ptnum);\n'
             )
@@ -534,7 +674,7 @@ def _extract_sop_mesh(
         n_pts = len(geo.points())
         n_prims = len(geo.prims())
         if n_pts == 0 or n_prims == 0:
-            if particles is None:
+            if particles is None and volume is None:
                 return None
             return {
                 "P": np.zeros((0, 3), dtype=np.float32),
@@ -548,7 +688,8 @@ def _extract_sop_mesh(
                 "n_polys": 0,
                 "n_tris": 0,
                 "particles": particles,
-                "n_particles": int(particles["pos"].shape[0]),
+                "n_particles": int(particles["pos"].shape[0]) if particles is not None else 0,
+                "volume": volume,
             }
 
         P = np.nan_to_num(
@@ -609,6 +750,7 @@ def _extract_sop_mesh(
             "n_tris": int(len(valid_tris)),
             "particles": particles,
             "n_particles": int(particles["pos"].shape[0]) if particles is not None else 0,
+            "volume": volume,
         }
     finally:
         prep.destroy()
@@ -778,6 +920,11 @@ def render_sop_studio(
     particle_style="sphere",
     particle_scale=1.0,
     particle_motion_stretch=0.04,
+    volume_mode="auto",
+    volume_density=1.0,
+    volume_emission=1.2,
+    volume_smoke_color=(0.80, 0.83, 0.88),
+    volume_steps=96,
 ):
     """Render a Houdini SOP node into a studio-lit PBR PNG image.
 
@@ -829,6 +976,11 @@ def render_sop_studio(
             particle_style=particle_style,
             particle_scale=particle_scale,
             particle_motion_stretch=particle_motion_stretch,
+            volume_mode=volume_mode,
+            volume_density=volume_density,
+            volume_emission=volume_emission,
+            volume_smoke_color=volume_smoke_color,
+            volume_steps=volume_steps,
         )
 
 
@@ -847,8 +999,9 @@ def _draw_render_hud(
     lighting_name,
     scene_name=None,
     n_particles=0,
+    volume_res=None,
 ):
-    """Draw a sleek translucent render-info HUD badge (filename, polygons/particles, render time) onto pil_img."""
+    """Draw a sleek translucent render-info HUD badge (filename, polygons/particles/volume, render time) onto pil_img."""
     w, h = pil_img.size
     base = pil_img.convert("RGBA")
     overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
@@ -872,13 +1025,15 @@ def _draw_render_hud(
         res_tag = f"{res[0]}×{res[1]}"
         line1 = f"{disp_file}   •   {res_tag} [{be_tag}]"
         parts2 = []
-        if n_polys > 0 or n_particles == 0:
+        if n_polys > 0 or (n_particles == 0 and volume_res is None):
             if n_tris != n_polys:
                 parts2.append(f"Полигоны: {poly_str} ({tri_str} тр.)")
             else:
                 parts2.append(f"Полигоны: {poly_str}")
         if n_particles > 0:
             parts2.append(f"Частицы: {part_str}")
+        if volume_res is not None:
+            parts2.append(f"Объём: {volume_res[0]}×{volume_res[1]}×{volume_res[2]}")
         parts2.append(f"Время: {render_sec:.2f} с")
         if scene_name:
             parts2.append(f"Сцена: {scene_name}")
@@ -888,13 +1043,15 @@ def _draw_render_hud(
         res_tag = f"{res[0]}x{res[1]}"
         line1 = f"{disp_file}  |  {res_tag} [{be_tag}]"
         parts2 = []
-        if n_polys > 0 or n_particles == 0:
+        if n_polys > 0 or (n_particles == 0 and volume_res is None):
             if n_tris != n_polys:
                 parts2.append(f"Polys: {poly_str} ({tri_str} tris)")
             else:
                 parts2.append(f"Polys: {poly_str}")
         if n_particles > 0:
             parts2.append(f"Particles: {part_str}")
+        if volume_res is not None:
+            parts2.append(f"Vol: {volume_res[0]}x{volume_res[1]}x{volume_res[2]}")
         parts2.append(f"Time: {render_sec:.2f}s")
         if scene_name:
             parts2.append(f"Scene: {scene_name}")
@@ -999,13 +1156,32 @@ def _render_sop_studio_impl(
     particle_style="sphere",
     particle_scale=1.0,
     particle_motion_stretch=0.04,
+    volume_mode="auto",
+    volume_density=1.0,
+    volume_emission=1.2,
+    volume_smoke_color=(0.80, 0.83, 0.88),
+    volume_steps=96,
 ):
     global _LAST_BACKEND, _LAST_LIGHTING, _LAST_STATS
     t_render_start = time.perf_counter()
+    vmode = (volume_mode or "auto").strip().lower()
+    enable_vol = vmode != "off"
+    if vmode == "thick_smoke":
+        volume_density = volume_density * 2.2
+        volume_smoke_color = (0.34, 0.36, 0.40)
+    elif vmode == "fire":
+        volume_density = volume_density * 1.45
+        volume_emission = volume_emission * 1.85
+        volume_smoke_color = (0.26, 0.27, 0.30)
+    elif vmode == "light_mist":
+        volume_density = volume_density * 0.45
+        volume_smoke_color = (0.90, 0.93, 0.98)
+
     mesh = _extract_sop_mesh(
         sop_node, frame=frame, material_mode=material_mode,
         double_sided=double_sided, wire_radius=wire_radius,
         particle_scale=particle_scale, particle_style=particle_style,
+        enable_volumes=enable_vol,
     )
     if mesh is None:
         raise RuntimeError(f"Пустая геометрия на ноде {sop_node.path()} (кадр {frame})")
@@ -1021,6 +1197,8 @@ def _render_sop_studio_impl(
     n_tris = mesh.get("n_tris", len(tris))
     particles = mesh.get("particles")
     n_particles = mesh.get("n_particles", 0)
+    volume = mesh.get("volume")
+    vol_res = volume["res"] if volume is not None else None
 
     bmins = []
     bmaxs = []
@@ -1032,6 +1210,9 @@ def _render_sop_studio_impl(
         pr = particles["rad"][:, None]
         bmins.append((pp - pr).min(axis=0))
         bmaxs.append((pp + pr).max(axis=0))
+    if volume is not None:
+        bmins.append(volume["bmin"])
+        bmaxs.append(volume["bmax"])
     bmin = np.min(np.stack(bmins, axis=0), axis=0)
     bmax = np.max(np.stack(bmaxs, axis=0), axis=0)
     center = 0.5 * (bmin + bmax) + np.array(look_offset, dtype=np.float32)
@@ -1222,6 +1403,7 @@ def _render_sop_studio_impl(
             "polygons": int(n_polys),
             "triangles": int(n_tris),
             "particles": int(n_particles),
+            "volume_res": vol_res,
             "render_time": float(elapsed),
             "res": (res_w, res_h),
             "backend": used_be,
@@ -1246,6 +1428,7 @@ def _render_sop_studio_impl(
                 lighting_name=_LAST_LIGHTING,
                 scene_name=hip_p or None,
                 n_particles=n_particles,
+                volume_res=vol_res,
             )
         os.makedirs(os.path.dirname(os.path.abspath(out_png)), exist_ok=True)
         pil_img.save(out_png, "PNG", optimize=True)
@@ -1281,6 +1464,11 @@ def _render_sop_studio_impl(
                     particles=particles,
                     particle_style=particle_style,
                     particle_motion_stretch=particle_motion_stretch,
+                    volume=volume,
+                    volume_density=volume_density,
+                    volume_emission=volume_emission,
+                    volume_smoke_color=volume_smoke_color,
+                    volume_steps=volume_steps,
                 )
                 _LAST_BACKEND = "gpu"
                 pil_img = Image.fromarray(u8, mode="RGB")

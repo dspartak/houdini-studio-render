@@ -354,6 +354,18 @@ class StudioRenderDialog(QtWidgets.QDialog):
         self.part_scale_spin.setToolTip("Множитель размера частиц (pscale или авто-радиус).")
         form.addRow("Масштаб частиц:", self.part_scale_spin)
 
+        # Volume / Pyro / OpenVDB rendering mode
+        self.vol_combo = QtWidgets.QComboBox()
+        self.vol_combo.addItems([
+            "Авто (дым + огонь Pyro/VDB)",
+            "Плотный тёмный дым",
+            "Яркий огонь / взрыв",
+            "Лёгкий туман / облака",
+            "Скрыть объёмы",
+        ])
+        self.vol_combo.setToolTip("GPU Volumetric Raymarching для Houdini Volume / OpenVDB полей density, flame, heat и temperature.")
+        form.addRow("Объёмы (Pyro/VDB):", self.vol_combo)
+
         layout.addLayout(form)
 
         # Checkboxes
@@ -423,12 +435,14 @@ class StudioRenderDialog(QtWidgets.QDialog):
         backend_map = ["auto", "gpu", "cpu"]
         light_map = ["auto", "scene", "hybrid", "studio"]
         part_map = ["sphere", "glow", "off"]
+        vol_map = ["auto", "thick_smoke", "fire", "light_mist", "off"]
         res = self._res_presets[self.res_combo.currentIndex()][1]
         mat_mode = mat_map[self.mat_combo.currentIndex()]
         backend_choice = backend_map[self.backend_combo.currentIndex()]
         light_choice = light_map[self.light_combo.currentIndex()]
         part_choice = part_map[self.part_combo.currentIndex()]
         part_scale = float(self.part_scale_spin.value())
+        vol_choice = vol_map[self.vol_combo.currentIndex()]
         ssaa = 2 if self.ssaa_combo.currentIndex() == 0 else 1
         out_png = self.path_edit.text().strip() or _default_output_path(label)
 
@@ -471,6 +485,7 @@ class StudioRenderDialog(QtWidgets.QDialog):
                 hud_filename=os.path.basename(out_png),
                 particle_style=part_choice,
                 particle_scale=part_scale,
+                volume_mode=vol_choice,
             )
             dt = time.time() - t0
             used_be = studio_render.get_last_backend().upper()
@@ -479,12 +494,14 @@ class StudioRenderDialog(QtWidgets.QDialog):
             poly_txt = f"{st.get('polygons', 0):,}".replace(",", " ")
             part_cnt = st.get("particles", 0)
             part_txt = f" | {part_cnt:,} част.".replace(",", " ") if part_cnt > 0 else ""
+            vres = st.get("volume_res")
+            vol_txt = f" | VDB {vres[0]}×{vres[1]}×{vres[2]}" if vres else ""
             res_txt = f"{res[0]}×{res[1]}"
             self.status_lbl.setText(
-                f"Готово за {dt:.2f} с | {poly_txt} полиг.{part_txt} | {res_txt} [{used_be} | {used_lt}] → {out_png}"
+                f"Готово за {dt:.2f} с | {poly_txt} полиг.{part_txt}{vol_txt} | {res_txt} [{used_be} | {used_lt}] → {out_png}"
             )
             hou.ui.setStatusMessage(
-                f"Studio Render [{used_be} | {used_lt}] {res_txt} ({poly_txt} полиг.{part_txt}) готов за {dt:.2f} с: {out_png}"
+                f"Studio Render [{used_be} | {used_lt}] {res_txt} ({poly_txt} полиг.{part_txt}{vol_txt}) готов за {dt:.2f} с: {out_png}"
             )
             # Refresh next default filename so consecutive renders don't overwrite each other
             self.path_edit.setText(_default_output_path(label))

@@ -696,6 +696,192 @@ void main() {
 """
 
 
+# ----------------------------------------------------------------------
+# GPU Volumetric Raymarching Shader (Pyro / OpenVDB Smoke, Clouds & Fire)
+# ----------------------------------------------------------------------
+_VOL_FRAG = r"""
+#version 330 core
+in vec2 v_uv;
+out vec4 frag_color;
+
+uniform sampler3D u_tex_vol;            // R = density, G = emission (flame/heat/temperature)
+uniform sampler2D u_tex_depth_coat_hit; // G-Buffer linear depth for exact geometry occlusion
+
+uniform vec2 u_res;
+uniform vec4 u_ndc_bounds;
+uniform vec3 u_eye;
+uniform vec3 u_cam_r;
+uniform vec3 u_cam_u;
+uniform vec3 u_cam_f;
+uniform float u_tan_x;
+uniform float u_tan_y;
+uniform float u_near;
+
+uniform vec3 u_vol_bmin;
+uniform vec3 u_vol_bmax;
+uniform float u_vol_density_scale;
+uniform float u_vol_emission_scale;
+uniform vec3 u_vol_smoke_col;
+uniform int u_vol_steps;
+
+uniform vec3 u_vol_light_dir;  // normalized direction TOWARD key light
+uniform vec3 u_vol_light_col;  // linear RGB radiance of key light
+uniform vec3 u_env_sky_col;
+uniform vec3 u_env_gnd_col;
+uniform vec3 u_flat_amb_col;
+uniform float u_exposure;
+
+uniform int u_add_floor;
+uniform float u_floor_y;
+uniform float u_radius;
+
+vec3 aces_tonemap(vec3 rgb) {
+    vec3 x = max(rgb, vec3(0.0));
+    vec3 mapped = (x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14);
+    return clamp(mapped, vec3(0.0), vec3(1.0));
+}
+
+float hg_phase(float cos_theta, float g) {
+    float g2 = g * g;
+    float denom = max(1.0 + g2 - 2.0 * g * cos_theta, 0.05);
+    return (1.0 - g2) / (4.0 * 3.14159265 * pow(denom, 1.5));
+}
+
+vec3 blackbody_fire(float t) {
+    float x = max(t, 0.0);
+    vec3 c0 = vec3(0.85, 0.05, 0.005); // deep ember red
+    vec3 c1 = vec3(1.00, 0.34, 0.03);  // vivid pyro orange
+    vec3 c2 = vec3(1.00, 0.80, 0.22);  // bright flame yellow
+    vec3 c3 = vec3(1.00, 0.97, 0.90);  // hot white core
+    vec3 col;
+    if (x < 0.30) {
+        col = mix(vec3(0.0), c0, x / 0.30);
+    } else if (x < 0.65) {
+        col = mix(c0, c1, (x - 0.30) / 0.35);
+    } else if (x < 1.05) {
+        col = mix(c1, c2, (x - 0.65) / 0.40);
+    } else {
+        col = mix(c2, c3, clamp((x - 1.05) / 0.55, 0.0, 1.0));
+    }
+    return col * (1.2 + x * 2.8);
+}
+
+void main() {
+    float ndc_x = mix(u_ndc_bounds.x, u_ndc_bounds.y, v_uv.x);
+    float ndc_y = mix(u_ndc_bounds.z, u_ndc_bounds.w, v_uv.y);
+
+    vec3 ray_step = u_cam_f + (ndc_x * u_tan_x) * u_cam_r + (ndc_y * u_tan_y) * u_cam_u;
+    float ray_len = length(ray_step);
+    vec3 ray_dir = ray_step / ray_len;
+    float cos_cam = dot(ray_dir, u_cam_f);
+
+    // Ray-AABB intersection with volume bounds
+    vec3 inv_d = 1.0 / mix(ray_dir, vec3(1e-6), lessThan(abs(ray_dir), vec3(1e-6)));
+    vec3 t0s = (u_vol_bmin - u_eye) * inv_d;
+    vec3 t1s = (u_vol_bmax - u_eye) * inv_d;
+    vec3 tsmall = min(t0s, t1s);
+    vec3 tbig = max(t0s, t1s);
+
+    float t_enter = max(max(tsmall.x, max(tsmall.y, tsmall.z)), u_near);
+    float t_exit = min(tbig.x, min(tbig.y, tbig.z));
+    if (t_exit <= t_enter) discard;
+
+    // Occlude cleanly against opaque G-Buffer geometry and studio floor
+    vec4 g_d = texture(u_tex_depth_coat_hit, v_uv);
+    if (g_d.z > 0.5) {
+        float t_mesh = g_d.x / max(cos_cam, 1e-4);
+        t_exit = min(t_exit, t_mesh);
+    } else if (u_add_floor != 0 && ray_dir.y < -1e-5) {
+        float t_fl = (u_floor_y - u_eye.y) / ray_dir.y;
+        if (t_fl > u_near && t_fl < u_radius * 16.0) {
+            t_exit = min(t_exit, t_fl);
+        }
+    }
+    if (t_exit <= t_enter) discard;
+
+    vec3 vol_size = max(u_vol_bmax - u_vol_bmin, vec3(1e-4));
+    vec3 inv_size = 1.0 / vol_size;
+    float diag = length(vol_size);
+
+    int steps = clamp(u_vol_steps, 32, 192);
+    float march_len = t_exit - t_enter;
+    float dt = march_len / float(steps);
+
+    // Interleaved gradient noise jitter eliminates slicing/banding
+    float jitter = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+    float t = t_enter + dt * jitter;
+
+    vec3 ldir = normalize(u_vol_light_dir);
+    float cos_l = dot(ray_dir, ldir);
+    float phase = mix(0.25, hg_phase(cos_l, 0.42) * 3.2, 0.65);
+
+    // Light march step size scaled to volume box
+    float l_step = diag * 0.075;
+    float sigma_t = u_vol_density_scale * (9.0 / max(diag, 0.25));
+
+    float transmittance = 1.0;
+    vec3 accum_lin = vec3(0.0);
+
+    for (int i = 0; i < 192; i++) {
+        if (i >= steps || transmittance < 0.012) break;
+        vec3 p = u_eye + ray_dir * t;
+        vec3 uvw = (p - u_vol_bmin) * inv_size;
+        vec2 de = texture(u_tex_vol, uvw).rg;
+        float dens = max(de.r, 0.0);
+        float emit = max(de.g, 0.0);
+
+        if (dens > 0.0015 || emit > 0.003) {
+            // Self-shadowing light march (7 steps toward key light with dual-octave multiple scattering)
+            float sh_od = 0.0;
+            if (dens > 0.0015) {
+                float lt_d = l_step * (0.35 + 0.65 * jitter);
+                for (int s = 0; s < 7; s++) {
+                    vec3 lp = p + ldir * lt_d;
+                    vec3 luvw = (lp - u_vol_bmin) * inv_size;
+                    if (any(lessThan(luvw, vec3(0.0))) || any(greaterThan(luvw, vec3(1.0)))) break;
+                    float ld_val = max(texture(u_tex_vol, luvw).r, 0.0);
+                    sh_od += ld_val * l_step;
+                    lt_d += l_step * 1.15;
+                }
+            }
+            float od_scaled = sh_od * sigma_t * 1.25;
+            // Dual-octave Beer-Lambert with crisp sculptural contrast between sunlit crests & dark undersides
+            float light_t = 0.80 * exp(-od_scaled) + 0.20 * exp(-od_scaled * 0.22);
+            float powder = 1.0 - 0.65 * exp(-dens * sigma_t * dt * 2.2);
+
+            float h_grad = clamp(uvw.y, 0.0, 1.0);
+            vec3 amb_lit = mix(u_env_gnd_col, u_env_sky_col, h_grad) * 0.72 + u_flat_amb_col;
+            vec3 direct_lit = u_vol_light_col * (light_t * phase * powder * 1.85);
+
+            // Internal fire illumination scattering softly into nearby smoke
+            vec3 fire_scatter = vec3(1.0, 0.36, 0.05) * (emit * u_vol_emission_scale * 1.35);
+
+            float ext = dens * sigma_t;
+            float step_alpha = 1.0 - exp(-ext * dt);
+
+            vec3 scatter_col = u_vol_smoke_col * (amb_lit + direct_lit + fire_scatter);
+            accum_lin += transmittance * step_alpha * scatter_col;
+
+            if (emit > 0.003 && u_vol_emission_scale > 0.001) {
+                vec3 em_col = blackbody_fire(emit * u_vol_emission_scale * 0.92);
+                float em_weight = clamp(emit * u_vol_emission_scale * dt * (4.2 / max(diag, 0.25)), 0.0, 1.6);
+                accum_lin += transmittance * em_col * em_weight;
+            }
+
+            transmittance *= (1.0 - step_alpha);
+        }
+        t += dt;
+    }
+
+    if (transmittance > 0.996 && dot(accum_lin, accum_lin) < 1e-6) discard;
+
+    // Tone-map scattered+emissive volume radiance and composite via GL_ONE, GL_SRC_ALPHA
+    vec3 vol_srgb = pow(aces_tonemap(accum_lin * u_exposure), vec3(1.0 / 2.2));
+    frag_color = vec4(vol_srgb, clamp(transmittance, 0.0, 1.0));
+}
+"""
+
+
 def _compile_shader(GL, src, shader_type):
     sh = GL.glCreateShader(shader_type)
     GL.glShaderSource(sh, src)
@@ -795,6 +981,7 @@ class _GPUStudioContext:
             self.prog_part_shadow = _link_program(GL, _PART_SHADOW_VERT, _PART_SHADOW_FRAG)
             self.prog_part_gbuf = _link_program(GL, _PART_GBUF_VERT, _PART_GBUF_FRAG)
             self.prog_part_glow = _link_program(GL, _PART_GLOW_VERT, _PART_GLOW_FRAG)
+            self.prog_vol = _link_program(GL, _DEFERRED_VERT, _VOL_FRAG)
 
             # Empty VAO for fullscreen triangle pass
             self.fs_vao = int(GL.glGenVertexArrays(1))
@@ -802,6 +989,7 @@ class _GPUStudioContext:
             self.mesh_vbo = int(GL.glGenBuffers(1))
             self.part_vao = int(GL.glGenVertexArrays(1))
             self.part_vbo = int(GL.glGenBuffers(1))
+            self._vol_tex = 0
 
             # Cached FBO state (reallocated lazily when dimensions change)
             self._sm_size = 0
@@ -926,6 +1114,11 @@ class _GPUStudioContext:
         particles=None,
         particle_style="sphere",
         particle_motion_stretch=0.04,
+        volume=None,
+        volume_density=1.0,
+        volume_emission=1.2,
+        volume_smoke_color=(0.80, 0.83, 0.88),
+        volume_steps=96,
     ):
         GL = self.GL
         prev_ctx = self.QtGui.QOpenGLContext.currentContext()
@@ -1206,6 +1399,97 @@ class _GPUStudioContext:
                 GL.glUniform1f(GL.glGetUniformLocation(pl, "u_exposure"), float(exposure))
                 GL.glDrawArraysInstanced(GL.GL_TRIANGLES, 0, 6, n_parts)
                 GL.glDisable(GL.GL_BLEND)
+
+            # ----------------------------------------------------------
+            # PASS 5: Volumetric Raymarching (Pyro / OpenVDB Smoke & Fire)
+            # ----------------------------------------------------------
+            if volume is not None and volume.get("data_rg") is not None:
+                vdata_rg = volume["data_rg"]  # (rz, ry, rx, 2) float32
+                rz, ry, rx = int(vdata_rg.shape[0]), int(vdata_rg.shape[1]), int(vdata_rg.shape[2])
+                if rx > 0 and ry > 0 and rz > 0:
+                    if not self._vol_tex:
+                        self._vol_tex = int(GL.glGenTextures(1))
+                    GL.glActiveTexture(GL.GL_TEXTURE0)
+                    GL.glBindTexture(GL.GL_TEXTURE_3D, self._vol_tex)
+                    GL.glPixelStorei(GL.GL_UNPACK_ALIGNMENT, 1)
+                    GL.glTexParameteri(GL.GL_TEXTURE_3D, GL.GL_TEXTURE_MIN_FILTER, GL.GL_LINEAR)
+                    GL.glTexParameteri(GL.GL_TEXTURE_3D, GL.GL_TEXTURE_MAG_FILTER, GL.GL_LINEAR)
+                    GL.glTexParameteri(GL.GL_TEXTURE_3D, GL.GL_TEXTURE_WRAP_S, GL.GL_CLAMP_TO_BORDER)
+                    GL.glTexParameteri(GL.GL_TEXTURE_3D, GL.GL_TEXTURE_WRAP_T, GL.GL_CLAMP_TO_BORDER)
+                    GL.glTexParameteri(GL.GL_TEXTURE_3D, GL.GL_TEXTURE_WRAP_R, GL.GL_CLAMP_TO_BORDER)
+                    GL.glTexParameterfv(GL.GL_TEXTURE_3D, GL.GL_TEXTURE_BORDER_COLOR, (0.0, 0.0, 0.0, 0.0))
+                    GL.glTexImage3D(
+                        GL.GL_TEXTURE_3D, 0, GL.GL_RG16F,
+                        rx, ry, rz, 0, GL.GL_RG, GL.GL_FLOAT,
+                        np.ascontiguousarray(vdata_rg, dtype=np.float32),
+                    )
+
+                    # Key light direction & color for volumetric self-shadowing
+                    vol_ldir = shadow_dir
+                    vol_lcol = np.array([2.2, 2.1, 2.0], dtype=np.float32)
+                    if lights_list:
+                        main_lt = lights_list[0]
+                        for lt in lights_list:
+                            if lt.get("is_shadow_caster"):
+                                main_lt = lt
+                                break
+                        vol_lcol = main_lt["color"]
+                        if main_lt["kind"] == 0:
+                            vol_ldir = main_lt["dir"]
+                        else:
+                            v_to = main_lt["pos"] - center
+                            vn = float(np.linalg.norm(v_to))
+                            if vn > 1e-4:
+                                vol_ldir = (v_to / vn).astype(np.float32)
+
+                    GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, self._out_fbo)
+                    GL.glViewport(0, 0, W, H)
+                    GL.glDisable(GL.GL_DEPTH_TEST)
+                    GL.glEnable(GL.GL_BLEND)
+                    # Premultiplied transmittance composite: out = vol_rgb + dst * transmittance
+                    GL.glBlendFunc(GL.GL_ONE, GL.GL_SRC_ALPHA)
+
+                    pv = self.prog_vol
+                    GL.glUseProgram(pv)
+                    GL.glActiveTexture(GL.GL_TEXTURE0)
+                    GL.glBindTexture(GL.GL_TEXTURE_3D, self._vol_tex)
+                    GL.glUniform1i(GL.glGetUniformLocation(pv, "u_tex_vol"), 0)
+                    GL.glActiveTexture(GL.GL_TEXTURE1)
+                    GL.glBindTexture(GL.GL_TEXTURE_2D, self._gbuf_tex_dch)
+                    GL.glUniform1i(GL.glGetUniformLocation(pv, "u_tex_depth_coat_hit"), 1)
+
+                    vbmin = volume["bmin"]
+                    vbmax = volume["bmax"]
+                    GL.glUniform2f(GL.glGetUniformLocation(pv, "u_res"), float(W), float(H))
+                    GL.glUniform4f(GL.glGetUniformLocation(pv, "u_ndc_bounds"), u_min, u_max, v_min, v_max)
+                    GL.glUniform3f(GL.glGetUniformLocation(pv, "u_eye"), float(eye[0]), float(eye[1]), float(eye[2]))
+                    GL.glUniform3f(GL.glGetUniformLocation(pv, "u_cam_r"), float(cam_r[0]), float(cam_r[1]), float(cam_r[2]))
+                    GL.glUniform3f(GL.glGetUniformLocation(pv, "u_cam_u"), float(cam_u[0]), float(cam_u[1]), float(cam_u[2]))
+                    GL.glUniform3f(GL.glGetUniformLocation(pv, "u_cam_f"), float(cam_f[0]), float(cam_f[1]), float(cam_f[2]))
+                    GL.glUniform1f(GL.glGetUniformLocation(pv, "u_tan_x"), float(tan_half_x))
+                    GL.glUniform1f(GL.glGetUniformLocation(pv, "u_tan_y"), float(tan_half_y))
+                    GL.glUniform1f(GL.glGetUniformLocation(pv, "u_near"), float(near))
+
+                    GL.glUniform3f(GL.glGetUniformLocation(pv, "u_vol_bmin"), float(vbmin[0]), float(vbmin[1]), float(vbmin[2]))
+                    GL.glUniform3f(GL.glGetUniformLocation(pv, "u_vol_bmax"), float(vbmax[0]), float(vbmax[1]), float(vbmax[2]))
+                    GL.glUniform1f(GL.glGetUniformLocation(pv, "u_vol_density_scale"), float(volume_density))
+                    GL.glUniform1f(GL.glGetUniformLocation(pv, "u_vol_emission_scale"), float(volume_emission))
+                    GL.glUniform3f(GL.glGetUniformLocation(pv, "u_vol_smoke_col"), float(volume_smoke_color[0]), float(volume_smoke_color[1]), float(volume_smoke_color[2]))
+                    GL.glUniform1i(GL.glGetUniformLocation(pv, "u_vol_steps"), int(volume_steps))
+
+                    GL.glUniform3f(GL.glGetUniformLocation(pv, "u_vol_light_dir"), float(vol_ldir[0]), float(vol_ldir[1]), float(vol_ldir[2]))
+                    GL.glUniform3f(GL.glGetUniformLocation(pv, "u_vol_light_col"), float(vol_lcol[0]), float(vol_lcol[1]), float(vol_lcol[2]))
+                    GL.glUniform3f(GL.glGetUniformLocation(pv, "u_env_sky_col"), float(env_sky_col[0]), float(env_sky_col[1]), float(env_sky_col[2]))
+                    GL.glUniform3f(GL.glGetUniformLocation(pv, "u_env_gnd_col"), float(env_gnd_col[0]), float(env_gnd_col[1]), float(env_gnd_col[2]))
+                    GL.glUniform3f(GL.glGetUniformLocation(pv, "u_flat_amb_col"), float(flat_amb_col[0]), float(flat_amb_col[1]), float(flat_amb_col[2]))
+                    GL.glUniform1f(GL.glGetUniformLocation(pv, "u_exposure"), float(exposure))
+                    GL.glUniform1i(GL.glGetUniformLocation(pv, "u_add_floor"), 1 if add_floor else 0)
+                    GL.glUniform1f(GL.glGetUniformLocation(pv, "u_floor_y"), float(floor_y))
+                    GL.glUniform1f(GL.glGetUniformLocation(pv, "u_radius"), float(radius))
+
+                    GL.glBindVertexArray(self.fs_vao)
+                    GL.glDrawArrays(GL.GL_TRIANGLES, 0, 3)
+                    GL.glDisable(GL.GL_BLEND)
 
             # Readback RGB8 buffer
             GL.glPixelStorei(GL.GL_PACK_ALIGNMENT, 1)
