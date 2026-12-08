@@ -157,14 +157,23 @@ uniform vec3 u_bg_bot;
 uniform vec3 u_floor_color;
 uniform int u_floor_grid;
 
-uniform vec3 u_key_dir;
-uniform vec3 u_fill_dir;
-uniform vec3 u_rim_dir;
-uniform float u_key_int;
-uniform float u_fill_int;
-uniform float u_rim_int;
-uniform float u_amb_int;
+// Multi-light array (supports up to 16 native Houdini /obj lights or 3-point studio rig)
+// u_light_pos_kind[i]: xyz = world pos (for point/spot), w = kind (0=distant, 1=point, 2=spot/area)
+// u_light_dir_atten[i]: xyz = dir toward light (kind 0) OR emit dir -Z (kind 2), w = atten_type (0=none,1=half,2=phys)
+// u_light_col_rad[i]:   xyz = linear RGB * intensity, w = atten_radius / soft_radius
+// u_light_cone[i]:      x = cos_inner, y = cos_outer, z = casts_shadow_flag (1.0 for shadow caster), w = unused
+const int MAX_LIGHTS = 16;
+uniform int u_num_lights;
+uniform vec4 u_light_pos_kind[16];
+uniform vec4 u_light_dir_atten[16];
+uniform vec4 u_light_col_rad[16];
+uniform vec4 u_light_cone[16];
+
+uniform vec3 u_env_sky_col;
+uniform vec3 u_env_gnd_col;
+uniform vec3 u_flat_amb_col;
 uniform float u_exposure;
+uniform int u_has_shadow;
 
 uniform vec3 u_sm_eye;
 uniform vec3 u_sm_r;
@@ -234,6 +243,47 @@ vec3 aces_tonemap(vec3 rgb) {
     return clamp(mapped, vec3(0.0), vec3(1.0));
 }
 
+void eval_light(int idx, vec3 wpos, out vec3 L, out vec3 radiance, out float is_shadow_caster) {
+    vec4 pk = u_light_pos_kind[idx];
+    vec4 da = u_light_dir_atten[idx];
+    vec4 cr = u_light_col_rad[idx];
+    vec4 cn = u_light_cone[idx];
+
+    int kind = int(pk.w + 0.5);
+    int atten_type = int(da.w + 0.5);
+    float soft_r = max(cr.w, 0.05);
+    is_shadow_caster = cn.z;
+
+    if (kind == 0) {
+        // Distant / Sun directional light (da.xyz points TOWARD the light)
+        L = normalize(da.xyz);
+        radiance = cr.rgb;
+        return;
+    }
+
+    vec3 to_l = pk.xyz - wpos;
+    float d = length(to_l);
+    L = to_l / max(d, 1e-5);
+
+    float atten = 1.0;
+    if (atten_type == 1) {
+        // Half-distance attenuation
+        atten = 1.0 / (1.0 + d / max(soft_r, 0.25));
+    } else if (atten_type == 2) {
+        // Physically-based inverse-square with soft area radius (prevents singularity)
+        atten = 1.0 / (d * d + soft_r * soft_r);
+    }
+
+    float cone_mul = 1.0;
+    if (kind == 2) {
+        // Spot light or one-sided Area light (da.xyz is emission direction -Z)
+        float cos_ang = dot(-L, normalize(da.xyz));
+        cone_mul = smoothstep(cn.y, cn.x, cos_ang);
+    }
+
+    radiance = cr.rgb * (atten * cone_mul);
+}
+
 void main() {
     float u_ndc = v_uv.x * 2.0 - 1.0;
     float v_ndc = v_uv.y * 2.0 - 1.0;
@@ -257,7 +307,7 @@ void main() {
                 float fl_dist = length(fl_pos.xz - u_center.xz);
                 float fade = exp(-pow(fl_dist / (u_radius * 4.8), 2.0));
 
-                float fl_sh = sample_shadow_pcf(fl_pos, u_radius * 0.012);
+                float fl_sh = (u_has_shadow != 0) ? sample_shadow_pcf(fl_pos, u_radius * 0.012) : 1.0;
                 float fl_ao = 0.55 + 0.45 * clamp(fl_dist / max(u_radius * 1.15, 0.1), 0.0, 1.0);
 
                 vec3 fl_albedo = u_floor_color;
@@ -269,8 +319,18 @@ void main() {
                     fl_albedo = mix(fl_albedo, vec3(0.30, 0.33, 0.40), 0.25 * line);
                 }
 
-                vec3 fl_lit = u_amb_int * fl_ao * vec3(0.90, 0.94, 1.05)
-                            + vec3(u_key_int * 0.35 * max(0.0, u_key_dir.y) * (0.35 + 0.65 * fl_sh));
+                // Accumulate ambient + ALL scene lights on the floor (creates real spotlight/point pools!)
+                vec3 fl_lit = (u_env_sky_col * 1.25 + u_flat_amb_col) * fl_ao;
+                for (int li = 0; li < MAX_LIGHTS; li++) {
+                    if (li >= u_num_lights) break;
+                    vec3 L, rad;
+                    float is_sc;
+                    eval_light(li, fl_pos, L, rad, is_sc);
+                    float ndotl = max(0.0, L.y);
+                    if (ndotl <= 0.0) continue;
+                    float lsh = (is_sc > 0.5) ? (0.35 + 0.65 * fl_sh) : 1.0;
+                    fl_lit += rad * (0.36 * ndotl * lsh);
+                }
                 vec3 fl_col = fl_albedo * fl_lit;
                 col = mix(col, fl_col, fade);
             }
@@ -289,38 +349,31 @@ void main() {
         vec3 wpos = u_eye + z_m * ray_step;
         vec3 V = -ray_dir;
         float ao = compute_ssao(v_uv, z_m);
-        float sh = sample_shadow_pcf(wpos, u_radius * 0.014);
+        float sh = (u_has_shadow != 0) ? sample_shadow_pcf(wpos, u_radius * 0.014) : 1.0;
 
         float ndotv = clamp(dot(N, V), 0.001, 1.0);
         vec3 F0 = mix(vec3(0.04), albedo, metal);
         vec3 fresnel = F0 + (vec3(1.0) - F0) * pow(1.0 - ndotv, 5.0);
 
         float hemi = clamp(N.y * 0.5 + 0.5, 0.0, 1.0);
-        vec3 sky_col = vec3(0.74, 0.82, 0.98);
-        vec3 gnd_col = vec3(0.18, 0.17, 0.21);
-        vec3 env_amb = mix(gnd_col, sky_col, hemi) * u_amb_int;
+        vec3 env_amb = mix(u_env_gnd_col, u_env_sky_col, hemi) + u_flat_amb_col;
 
         vec3 R = 2.0 * ndotv * N - V;
         float r_y = R.y;
         float sb_band = exp(-pow((r_y - 0.58) / (0.16 + rough * 0.40), 2.0));
         float sb_horz = exp(-pow((r_y + 0.08) / (0.12 + rough * 0.30), 2.0)) * 0.22;
-        vec3 env_spec = (sky_col * (0.18 + 1.35 * sb_band) + gnd_col * (0.28 + sb_horz)) * (1.0 - rough * 0.55);
+        vec3 env_spec = (u_env_sky_col * (0.64 + 4.82 * sb_band) + u_env_gnd_col * (1.0 + 3.57 * sb_horz)) * (1.0 - rough * 0.55);
 
         col = (albedo * (1.0 - metal) * env_amb + fresnel * env_spec * (0.32 + 0.58 * metal)) * ao;
 
         float spec_pow = clamp(2.0 / max(rough * rough, 0.015) - 2.0, 4.0, 220.0);
         float spec_norm = (spec_pow + 8.0) / (8.0 * PI);
 
-        vec3 l_dirs[3] = vec3[3](u_key_dir, u_fill_dir, u_rim_dir);
-        vec3 l_cols[3] = vec3[3](
-            vec3(1.0, 0.96, 0.90) * u_key_int,
-            vec3(0.76, 0.88, 1.0) * u_fill_int,
-            vec3(0.95, 0.98, 1.0) * u_rim_int
-        );
-        float l_shs[3] = float[3](sh, 1.0, 1.0);
-
-        for (int li = 0; li < 3; li++) {
-            vec3 L = l_dirs[li];
+        for (int li = 0; li < MAX_LIGHTS; li++) {
+            if (li >= u_num_lights) break;
+            vec3 L, rad;
+            float is_sc;
+            eval_light(li, wpos, L, rad, is_sc);
             float ndotl = clamp(dot(N, L), 0.0, 1.0);
             if (ndotl <= 0.0) continue;
             vec3 Hvec = normalize(V + L);
@@ -332,7 +385,8 @@ void main() {
                 float cc = coat * 0.14 * (pow(1.0 - ndotv, 3.0) + 0.25) * pow(ndoth, 96.0) * 14.0;
                 spec += vec3(cc);
             }
-            col += (diff + spec) * l_cols[li] * ndotl * l_shs[li];
+            float lsh = (is_sc > 0.5) ? sh : 1.0;
+            col += (diff + spec) * rad * (ndotl * lsh);
         }
     }
 
@@ -556,9 +610,9 @@ class _GPUStudioContext:
         W, H, ssaa,
         eye, cam_r, cam_u, cam_f, tan_half_x, tan_half_y, near, dist,
         center, radius,
-        key_dir, fill_dir, rim_dir,
+        lights_list, shadow_dir, has_shadow, env_sky_col, env_gnd_col, flat_amb_col,
         double_sided, add_floor, floor_y, bg_top, bg_bot, floor_color, floor_grid,
-        key_intensity, fill_intensity, rim_intensity, ambient_intensity, exposure,
+        exposure,
         sm_size=1536,
     ):
         GL = self.GL
@@ -593,8 +647,8 @@ class _GPUStudioContext:
                 GL.glEnableVertexAttribArray(loc)
                 GL.glVertexAttribPointer(loc, 3, GL.GL_FLOAT, GL.GL_FALSE, stride, ctypes.c_void_p(offset_floats * 4))
 
-            # Shadow map orthographic camera basis (matches CPU _rasterize_shadow_map)
-            ld = key_dir / max(float(np.linalg.norm(key_dir)), 1e-8)
+            # Shadow map orthographic camera basis (driven by primary shadow-casting light)
+            ld = shadow_dir / max(float(np.linalg.norm(shadow_dir)), 1e-8)
             sm_eye = (center + ld * (radius * 4.0)).astype(np.float32)
             sm_f = center - sm_eye
             sm_f = (sm_f / max(float(np.linalg.norm(sm_f)), 1e-8)).astype(np.float32)
@@ -607,26 +661,27 @@ class _GPUStudioContext:
             sm_zfar = float(max(radius * 9.0, 1.0))
 
             # ----------------------------------------------------------
-            # PASS 1: Key-Light Shadow Map (Depth Only)
+            # PASS 1: Primary Shadow-Casting Light Shadow Map (Depth Only)
             # ----------------------------------------------------------
-            GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, self._sm_fbo)
-            GL.glViewport(0, 0, sm_size, sm_size)
-            GL.glEnable(GL.GL_DEPTH_TEST)
-            GL.glDepthFunc(GL.GL_LESS)
-            GL.glDisable(GL.GL_CULL_FACE)
-            GL.glDisable(GL.GL_BLEND)
-            GL.glClearDepth(1.0)
-            GL.glClear(GL.GL_DEPTH_BUFFER_BIT)
+            if has_shadow:
+                GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, self._sm_fbo)
+                GL.glViewport(0, 0, sm_size, sm_size)
+                GL.glEnable(GL.GL_DEPTH_TEST)
+                GL.glDepthFunc(GL.GL_LESS)
+                GL.glDisable(GL.GL_CULL_FACE)
+                GL.glDisable(GL.GL_BLEND)
+                GL.glClearDepth(1.0)
+                GL.glClear(GL.GL_DEPTH_BUFFER_BIT)
 
-            GL.glUseProgram(self.prog_shadow)
-            GL.glUniform3f(GL.glGetUniformLocation(self.prog_shadow, "u_sm_eye"), float(sm_eye[0]), float(sm_eye[1]), float(sm_eye[2]))
-            GL.glUniform3f(GL.glGetUniformLocation(self.prog_shadow, "u_sm_r"), float(sm_r[0]), float(sm_r[1]), float(sm_r[2]))
-            GL.glUniform3f(GL.glGetUniformLocation(self.prog_shadow, "u_sm_u"), float(sm_u[0]), float(sm_u[1]), float(sm_u[2]))
-            GL.glUniform3f(GL.glGetUniformLocation(self.prog_shadow, "u_sm_f"), float(sm_f[0]), float(sm_f[1]), float(sm_f[2]))
-            GL.glUniform1f(GL.glGetUniformLocation(self.prog_shadow, "u_sm_inv_ext"), sm_inv_ext)
-            GL.glUniform1f(GL.glGetUniformLocation(self.prog_shadow, "u_sm_zfar"), sm_zfar)
+                GL.glUseProgram(self.prog_shadow)
+                GL.glUniform3f(GL.glGetUniformLocation(self.prog_shadow, "u_sm_eye"), float(sm_eye[0]), float(sm_eye[1]), float(sm_eye[2]))
+                GL.glUniform3f(GL.glGetUniformLocation(self.prog_shadow, "u_sm_r"), float(sm_r[0]), float(sm_r[1]), float(sm_r[2]))
+                GL.glUniform3f(GL.glGetUniformLocation(self.prog_shadow, "u_sm_u"), float(sm_u[0]), float(sm_u[1]), float(sm_u[2]))
+                GL.glUniform3f(GL.glGetUniformLocation(self.prog_shadow, "u_sm_f"), float(sm_f[0]), float(sm_f[1]), float(sm_f[2]))
+                GL.glUniform1f(GL.glGetUniformLocation(self.prog_shadow, "u_sm_inv_ext"), sm_inv_ext)
+                GL.glUniform1f(GL.glGetUniformLocation(self.prog_shadow, "u_sm_zfar"), sm_zfar)
 
-            GL.glDrawArrays(GL.GL_TRIANGLES, 0, n_verts)
+                GL.glDrawArrays(GL.GL_TRIANGLES, 0, n_verts)
 
             # ----------------------------------------------------------
             # PASS 2: Perspective Camera G-Buffer (MRT)
@@ -693,14 +748,35 @@ class _GPUStudioContext:
             GL.glUniform3f(GL.glGetUniformLocation(p, "u_floor_color"), float(floor_color[0]), float(floor_color[1]), float(floor_color[2]))
             GL.glUniform1i(GL.glGetUniformLocation(p, "u_floor_grid"), 1 if floor_grid else 0)
 
-            GL.glUniform3f(GL.glGetUniformLocation(p, "u_key_dir"), float(key_dir[0]), float(key_dir[1]), float(key_dir[2]))
-            GL.glUniform3f(GL.glGetUniformLocation(p, "u_fill_dir"), float(fill_dir[0]), float(fill_dir[1]), float(fill_dir[2]))
-            GL.glUniform3f(GL.glGetUniformLocation(p, "u_rim_dir"), float(rim_dir[0]), float(rim_dir[1]), float(rim_dir[2]))
-            GL.glUniform1f(GL.glGetUniformLocation(p, "u_key_int"), float(key_intensity))
-            GL.glUniform1f(GL.glGetUniformLocation(p, "u_fill_int"), float(fill_intensity))
-            GL.glUniform1f(GL.glGetUniformLocation(p, "u_rim_int"), float(rim_intensity))
-            GL.glUniform1f(GL.glGetUniformLocation(p, "u_amb_int"), float(ambient_intensity))
+            # Upload packed multi-light uniform arrays (up to 16 lights)
+            n_lights = min(len(lights_list), 16)
+            pk_arr = np.zeros((16, 4), dtype=np.float32)
+            da_arr = np.zeros((16, 4), dtype=np.float32)
+            cr_arr = np.zeros((16, 4), dtype=np.float32)
+            cn_arr = np.zeros((16, 4), dtype=np.float32)
+            for idx in range(n_lights):
+                lt = lights_list[idx]
+                pk_arr[idx, 0:3] = lt["pos"]
+                pk_arr[idx, 3] = float(lt["kind"])
+                da_arr[idx, 0:3] = lt["dir"]
+                da_arr[idx, 3] = float(lt["atten_type"])
+                cr_arr[idx, 0:3] = lt["color"]
+                cr_arr[idx, 3] = float(lt["atten_radius"])
+                cn_arr[idx, 0] = float(lt["cos_inner"])
+                cn_arr[idx, 1] = float(lt["cos_outer"])
+                cn_arr[idx, 2] = 1.0 if lt.get("is_shadow_caster") else 0.0
+
+            GL.glUniform1i(GL.glGetUniformLocation(p, "u_num_lights"), n_lights)
+            GL.glUniform4fv(GL.glGetUniformLocation(p, "u_light_pos_kind"), 16, pk_arr)
+            GL.glUniform4fv(GL.glGetUniformLocation(p, "u_light_dir_atten"), 16, da_arr)
+            GL.glUniform4fv(GL.glGetUniformLocation(p, "u_light_col_rad"), 16, cr_arr)
+            GL.glUniform4fv(GL.glGetUniformLocation(p, "u_light_cone"), 16, cn_arr)
+
+            GL.glUniform3f(GL.glGetUniformLocation(p, "u_env_sky_col"), float(env_sky_col[0]), float(env_sky_col[1]), float(env_sky_col[2]))
+            GL.glUniform3f(GL.glGetUniformLocation(p, "u_env_gnd_col"), float(env_gnd_col[0]), float(env_gnd_col[1]), float(env_gnd_col[2]))
+            GL.glUniform3f(GL.glGetUniformLocation(p, "u_flat_amb_col"), float(flat_amb_col[0]), float(flat_amb_col[1]), float(flat_amb_col[2]))
             GL.glUniform1f(GL.glGetUniformLocation(p, "u_exposure"), float(exposure))
+            GL.glUniform1i(GL.glGetUniformLocation(p, "u_has_shadow"), 1 if has_shadow else 0)
 
             GL.glUniform3f(GL.glGetUniformLocation(p, "u_sm_eye"), float(sm_eye[0]), float(sm_eye[1]), float(sm_eye[2]))
             GL.glUniform3f(GL.glGetUniformLocation(p, "u_sm_r"), float(sm_r[0]), float(sm_r[1]), float(sm_r[2]))

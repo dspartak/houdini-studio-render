@@ -11,8 +11,16 @@
 
 *Сцена `Street Light + Cable` (15 747 полигонов, `1280×720` @ `2× SSAA` = `2560×1440`): **0.43 с на GPU** против **7.34 с на CPU** (**ускорение в 17× раза** при более чёткой карте теней `1536×1536` и совпадении картинки `PSNR = 43.8 dB`).*
 
+### 💡 Поддержка родных источников света Houdini (`/obj`)
+
+![Родные источники света Houdini](preview/native_lights_showcase.png)
+
+*Слева: родной `hlight::2.0` (`Distant`) с тёплым закатным светом + `envlight`. Справа: ночная улица с 3 родными `Spot Light` + 1 неоновым `Point Light` — реальные конусы света, затухание и цветные блики за **0.43 с на GPU** (`PSNR = 46.2 dB` с CPU).*
+
 ## Возможности
 - **Аппаратное GPU-ускорение (`backend="auto" | "gpu" | "cpu"`)** — 3-проходный deferred PBR пайплайн на OpenGL 3.3 Core (Shadow Map `1536×1536` → MRT G-Buffer → полноэкранный PBR + PCF + SSAO + ACES) с безопасным сохранением/восстановлением контекста Houdini и прозрачным откатом на CPU NumPy при отсутствии GPU.
+- **Родные источники света Houdini (`lighting_mode="auto" | "scene" | "hybrid" | "studio"`)** — автоматически считывает до 16 активных нод света из `/obj` (включая вложенные `subnet`): `hlight::2.0` (`Point`, `Spot` с `coneangle`/`conedelta`, `Distant`, `Sun`, `Grid`/`Disk`/`Sphere` Area), `envlight` и `ambient` с учётом `light_color`, `light_intensity`, `light_exposure`, затухания (`atten_type`) и теней от главного света.
+- **Выбор области рендера** — **«Вся видимая сцена (/obj)»** (по умолчанию на `/obj`, включая вложенные `subnet`) или **«Только выделенное»** (по умолчанию внутри SOP-сети).
 - **Рендер из текущего Viewport** — автоматически считывает позицию, направление и FOV активной камеры вьюпорта (что видите на экране, то и рендерится) либо строит авто-орбиту 3/4 вокруг объекта.
 - **Умный выбор геометрии** — рендерит выделенную SOP-ноду, выделенные OBJ-объекты (авто-сборка в мировых координатах) или всю видимую сцену `/obj` целиком.
 - **4 пресета PBR-материалов**:
@@ -53,8 +61,9 @@ studio_render.render_sop_studio(
     material_mode="cd_matte",
     add_floor=True,
     floor_grid=True,
-    backend="auto",      # "auto" (GPU -> CPU), "gpu" или "cpu"
-    shadow_res=1536,     # разрешение карты теней (по умолчанию 1536 на GPU / 768 на CPU)
+    backend="auto",       # "auto" (GPU -> CPU), "gpu" или "cpu"
+    lighting_mode="auto", # "auto" (родной свет /obj -> студия), "scene", "hybrid" или "studio"
+    shadow_res=1536,      # разрешение карты теней (по умолчанию 1536 на GPU / 768 на CPU)
 )
 ```
 
@@ -66,3 +75,4 @@ studio_render.render_sop_studio(
 - `config/Icons/studio_render.svg` — векторная иконка инструмента.
 - `preview/studio_render_demo.png` — демонстрация пресетов материалов.
 - `preview/gpu_vs_cpu_benchmark.png` — сравнение скорости и качества GPU vs CPU.
+- `preview/native_lights_showcase.png` — демонстрация родных источников света Houdini (`Distant`, `Spot`, `Point`, `Envlight`).

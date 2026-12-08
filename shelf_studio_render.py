@@ -231,6 +231,18 @@ class StudioRenderDialog(QtWidgets.QDialog):
         gpu_lbl.setStyleSheet(gpu_style)
         layout.addWidget(gpu_lbl)
 
+        # Native Houdini Scene Lights Status Badge
+        sl_info = studio_render.extract_scene_lights()
+        if sl_info["total_count"] > 0:
+            lt_txt = f"💡 Родной свет сцены (/obj): {sl_info['total_count']} ({sl_info['summary']})"
+            lt_style = "color: #ffd670; font-size: 11px; font-weight: bold; padding: 4px 8px; background: #2b2514; border-radius: 4px;"
+        else:
+            lt_txt = "💡 Родных источников света в /obj нет — используется встроенный 3-точечный свет"
+            lt_style = "color: #9fb0c8; font-size: 11px; padding: 4px 8px; background: #1d232d; border-radius: 4px;"
+        lt_lbl = QtWidgets.QLabel(lt_txt)
+        lt_lbl.setStyleSheet(lt_style)
+        layout.addWidget(lt_lbl)
+
         form = QtWidgets.QFormLayout()
         form.setSpacing(8)
 
@@ -259,6 +271,16 @@ class StudioRenderDialog(QtWidgets.QDialog):
             "Только CPU (NumPy)",
         ])
         form.addRow("Движок (Backend):", self.backend_combo)
+
+        # Lighting mode
+        self.light_combo = QtWidgets.QComboBox()
+        self.light_combo.addItems([
+            "Авто (Родной свет /obj → Студия)",
+            "Только родной свет сцены (/obj)",
+            "Свет сцены + студийная подсветка (Hybrid)",
+            "Встроенный студийный свет (3-Point)",
+        ])
+        form.addRow("Освещение:", self.light_combo)
 
         # Camera mode
         self.cam_combo = QtWidgets.QComboBox()
@@ -369,9 +391,11 @@ class StudioRenderDialog(QtWidgets.QDialog):
         res_map = [(1280, 720), (1000, 660), (1920, 1080), (800, 800)]
         mat_map = ["cd_matte", "cd_plastic", "gear_metal", "custom_pbr"]
         backend_map = ["auto", "gpu", "cpu"]
+        light_map = ["auto", "scene", "hybrid", "studio"]
         res = res_map[self.res_combo.currentIndex()]
         mat_mode = mat_map[self.mat_combo.currentIndex()]
         backend_choice = backend_map[self.backend_combo.currentIndex()]
+        light_choice = light_map[self.light_combo.currentIndex()]
         ssaa = 2 if self.ssaa_combo.currentIndex() == 0 else 1
         out_png = self.path_edit.text().strip() or _default_output_path(label)
 
@@ -409,11 +433,13 @@ class StudioRenderDialog(QtWidgets.QDialog):
                 add_floor=self.chk_floor.isChecked(),
                 floor_grid=self.chk_floor.isChecked(),
                 backend=backend_choice,
+                lighting_mode=light_choice,
             )
             dt = time.time() - t0
             used_be = studio_render.get_last_backend().upper()
-            self.status_lbl.setText(f"Готово за {dt:.2f} с [{used_be}] → {out_png}")
-            hou.ui.setStatusMessage(f"Studio Render [{used_be}] готов за {dt:.2f} с: {out_png}")
+            used_lt = studio_render.get_last_lighting()
+            self.status_lbl.setText(f"Готово за {dt:.2f} с [{used_be} | {used_lt}] → {out_png}")
+            hou.ui.setStatusMessage(f"Studio Render [{used_be} | {used_lt}] готов за {dt:.2f} с: {out_png}")
             # Refresh next default filename so consecutive renders don't overwrite each other
             self.path_edit.setText(_default_output_path(label))
             if self.chk_open.isChecked() and os.path.exists(out_png):

@@ -46,6 +46,253 @@ def get_last_backend():
     return _LAST_BACKEND
 
 
+_LAST_LIGHTING = "studio"
+
+
+def get_last_lighting():
+    """Return the lighting rig ('scene', 'hybrid', or 'studio') used by the most recent render."""
+    return _LAST_LIGHTING
+
+
+def _eval_parm_safe(node, name, default=None):
+    p = node.parm(name)
+    if p is not None:
+        try:
+            return p.eval()
+        except Exception:
+            return default
+    pt = node.parmTuple(name)
+    if pt is not None:
+        try:
+            return tuple(pt.eval())
+        except Exception:
+            return default
+    return default
+
+
+def extract_scene_lights(container=None, max_lights=16):
+    """
+    Recursively collect enabled, visible native Houdini lights under `/obj`:
+      - `hlight` / `hlight::2.0` / `sunlight` (Point, Spot, Distant, Sun, Grid, Disk, Sphere, Line, Tube)
+      - `envlight` (Environment / Skylight)
+      - `ambient` (Ambient light)
+    Returns a dict with `lights` (up to `max_lights`), `env_color`, `amb_color`, and `summary`.
+    """
+    if container is None:
+        container = hou.node("/obj")
+    lights = []
+    env_color = np.zeros(3, dtype=np.float32)
+    amb_color = np.zeros(3, dtype=np.float32)
+    has_env = False
+    has_amb = False
+    type_counts = {}
+
+    def _walk(parent):
+        nonlocal env_color, amb_color, has_env, has_amb
+        if parent is None:
+            return
+        for n in parent.children():
+            try:
+                if not n.isDisplayFlagSet():
+                    continue
+            except Exception:
+                continue
+            tname = n.type().name().lower()
+            if tname == "subnet":
+                _walk(n)
+                continue
+
+            # Check light enable flag
+            en = _eval_parm_safe(n, "light_enable", 1)
+            if en == 0:
+                continue
+
+            if "envlight" in tname or "indirectlight" in tname:
+                col = np.array(_eval_parm_safe(n, "light_color", (1.0, 1.0, 1.0))[:3], dtype=np.float32)
+                col = np.power(np.clip(col, 0.0, 10.0), 1.95)
+                inten = float(_eval_parm_safe(n, "light_intensity", 1.0))
+                exp = float(_eval_parm_safe(n, "light_exposure", 0.0))
+                env_color += col * (inten * (2.0 ** exp))
+                has_env = True
+                type_counts["Env"] = type_counts.get("Env", 0) + 1
+                continue
+
+            if tname == "ambient":
+                col = np.array(_eval_parm_safe(n, "light_color", (0.1, 0.1, 0.1))[:3], dtype=np.float32)
+                col = np.power(np.clip(col, 0.0, 10.0), 1.95)
+                inten = float(_eval_parm_safe(n, "light_intensity", 1.0))
+                amb_color += col * inten
+                has_amb = True
+                type_counts["Ambient"] = type_counts.get("Ambient", 0) + 1
+                continue
+
+            if not (tname.startswith("hlight") or "sunlight" in tname or "rslight" in tname or tname == "light"):
+                continue
+
+            xf = n.worldTransform()
+            pos_v = hou.Vector3(0.0, 0.0, 0.0) * xf
+            fwd_v = (hou.Vector3(0.0, 0.0, -1.0) * xf) - pos_v
+            if fwd_v.length() > 1e-6:
+                fwd_v = fwd_v.normalized()
+            else:
+                fwd_v = hou.Vector3(0.0, -1.0, 0.0)
+
+            pos = np.array([pos_v.x(), pos_v.y(), pos_v.z()], dtype=np.float32)
+            emit_dir = np.array([fwd_v.x(), fwd_v.y(), fwd_v.z()], dtype=np.float32)
+
+            col = np.array(_eval_parm_safe(n, "light_color", (1.0, 1.0, 1.0))[:3], dtype=np.float32)
+            col = np.power(np.clip(col, 0.0, 10.0), 1.95)
+            inten = float(_eval_parm_safe(n, "light_intensity", 1.0))
+            exp = float(_eval_parm_safe(n, "light_exposure", 0.0))
+            gain = max(0.0, inten * (2.0 ** exp))
+
+            # Determine Houdini light_type (can be int index or string token)
+            lt_raw = _eval_parm_safe(n, "light_type", 0)
+            lt_str = ""
+            if isinstance(lt_raw, str):
+                lt_str = lt_raw.lower()
+            else:
+                lt_map = {
+                    0: "point", 1: "line", 2: "grid", 3: "disk",
+                    4: "sphere", 5: "tube", 6: "geo", 7: "distant", 8: "sun",
+                }
+                lt_str = lt_map.get(int(lt_raw), "point")
+            if "sunlight" in tname:
+                lt_str = "sun"
+
+            cone_on = int(_eval_parm_safe(n, "coneenable", 0)) != 0
+            atten_raw = _eval_parm_safe(n, "atten_type", 2)
+            if isinstance(atten_raw, str):
+                atten_type = {"none": 0, "half": 1, "physical": 2}.get(atten_raw.lower(), 2)
+            else:
+                atten_type = int(atten_raw) if int(atten_raw) in (0, 1, 2) else 2
+
+            atten_start = float(_eval_parm_safe(n, "atten_start", 0.0))
+            areasize = _eval_parm_safe(n, "areasize", (1.0, 1.0))
+            if isinstance(areasize, (tuple, list)) and len(areasize) >= 2:
+                area_r = max(0.25, 0.5 * max(float(areasize[0]), float(areasize[1])))
+                area_flux = max(0.25, float(areasize[0]) * float(areasize[1]))
+            else:
+                area_r = 0.5
+                area_flux = 1.0
+
+            sh_raw = _eval_parm_safe(n, "shadow_type", 1)
+            casts_shadow = (str(sh_raw).lower() != "off") and (sh_raw != 0)
+
+            cos_inner = 1.0
+            cos_outer = -2.0
+            atten_radius = max(0.35, atten_start)
+
+            if lt_str in ("distant", "sun"):
+                kind = 0
+                ldir = -emit_dir  # Direction TOWARD the light source!
+                # Houdini Distant light default intensity 1.0 -> match pleasant studio exposure (~2.2)
+                radiance = col * (gain * 2.2)
+                label_k = "Distant" if lt_str == "distant" else "Sun"
+                power_score = float(np.mean(radiance)) * 100.0
+            elif cone_on:
+                kind = 2
+                ldir = emit_dir  # Emission axis (-Z)
+                c_ang = max(1.0, min(175.0, float(_eval_parm_safe(n, "coneangle", 45.0))))
+                c_del = max(0.5, float(_eval_parm_safe(n, "conedelta", 10.0)))
+                half_in = math.radians(max(0.5, c_ang * 0.5 - c_del * 0.5))
+                half_out = math.radians(min(89.5, c_ang * 0.5 + c_del * 0.5))
+                cos_inner = math.cos(half_in)
+                cos_outer = math.cos(half_out)
+                atten_radius = max(0.5, atten_start, area_r)
+                # Scale slightly so default Houdini spot/point at typical 3-10m reads clearly
+                radiance = col * (gain * (8.0 if atten_type == 2 else 2.2))
+                label_k = "Spot"
+                power_score = float(np.mean(radiance)) * 10.0
+            elif lt_str in ("grid", "disk"):
+                kind = 2
+                ldir = emit_dir  # One-sided softbox along -Z
+                cos_inner = math.cos(math.radians(65.0))
+                cos_outer = math.cos(math.radians(89.0))
+                atten_radius = max(area_r, atten_start, 0.5)
+                norm_area = int(_eval_parm_safe(n, "normalizearea", 0))
+                flux_mul = 1.0 if norm_area else min(area_flux, 16.0)
+                radiance = col * (gain * flux_mul * (6.0 if atten_type == 2 else 2.0))
+                label_k = "Area"
+                power_score = float(np.mean(radiance)) * 8.0
+            else:
+                kind = 1
+                ldir = emit_dir
+                atten_radius = max(0.5, atten_start, area_r if lt_str in ("sphere", "tube", "line") else 0.5)
+                radiance = col * (gain * (8.0 if atten_type == 2 else 2.2))
+                label_k = "Point" if lt_str == "point" else "Area"
+                power_score = float(np.mean(radiance)) * 6.0
+
+            type_counts[label_k] = type_counts.get(label_k, 0) + 1
+            lights.append({
+                "name": n.name(),
+                "kind": kind,
+                "pos": pos,
+                "dir": ldir,
+                "color": radiance.astype(np.float32),
+                "atten_type": atten_type,
+                "atten_radius": float(atten_radius),
+                "cos_inner": float(cos_inner),
+                "cos_outer": float(cos_outer),
+                "casts_shadow": bool(casts_shadow),
+                "is_shadow_caster": False,
+                "power_score": float(power_score),
+            })
+
+    _walk(container)
+    # Sort brightest / distant lights first if more than max_lights exist
+    lights.sort(key=lambda d: d["power_score"], reverse=True)
+    lights = lights[:max_lights]
+    total_count = sum(type_counts.values())
+    summary = ", ".join(f"{v} {k}" for k, v in type_counts.items()) if type_counts else "нет"
+    return {
+        "lights": lights,
+        "env_color": env_color,
+        "has_env": has_env,
+        "amb_color": amb_color,
+        "has_amb": has_amb,
+        "total_count": total_count,
+        "summary": summary,
+    }
+
+
+def _eval_light_cpu(lt, wpos):
+    """Vectorized NumPy light evaluation matching GLSL `eval_light()` in `studio_render_gpu.py`."""
+    kind = lt["kind"]
+    atten_type = lt["atten_type"]
+    soft_r = max(float(lt["atten_radius"]), 0.05)
+    col = lt["color"][None, :]
+
+    if kind == 0:
+        ldir = lt["dir"] / max(float(np.linalg.norm(lt["dir"])), 1e-8)
+        L = np.broadcast_to(ldir[None, :], wpos.shape)
+        rad = np.broadcast_to(col, wpos.shape)
+        return L, rad
+
+    to_l = lt["pos"][None, :] - wpos
+    d = np.linalg.norm(to_l, axis=1, keepdims=True)
+    L = to_l / np.maximum(d, 1e-5)
+
+    if atten_type == 1:
+        atten = 1.0 / (1.0 + d / max(soft_r, 0.25))
+    elif atten_type == 2:
+        atten = 1.0 / (d * d + soft_r * soft_r)
+    else:
+        atten = np.ones_like(d)
+
+    cone_mul = 1.0
+    if kind == 2:
+        edir = lt["dir"] / max(float(np.linalg.norm(lt["dir"])), 1e-8)
+        cos_ang = np.sum((-L) * edir[None, :], axis=1, keepdims=True)
+        c_in = float(lt["cos_inner"])
+        c_out = float(lt["cos_outer"])
+        t = np.clip((cos_ang - c_out) / max(c_in - c_out, 1e-5), 0.0, 1.0)
+        cone_mul = t * t * (3.0 - 2.0 * t)
+
+    rad = col * (atten * cone_mul)
+    return L, rad
+
+
 def _extract_sop_mesh(sop_node, frame=1, material_mode="cd_matte", double_sided=False, wire_radius=0.0):
     """Cook a SOP node at `frame`, unpack & triangulate, and return NumPy mesh arrays."""
     hou.setFrame(frame)
@@ -396,6 +643,7 @@ def render_sop_studio(
     exposure=1.05,
     backend="auto",
     shadow_res=None,
+    lighting_mode="auto",
 ):
     """Render a Houdini SOP node into a studio-lit PBR PNG image.
 
@@ -403,6 +651,11 @@ def render_sop_studio(
       - "auto" (default): uses OpenGL 3.3 Core GPU when available, else falls back to CPU NumPy.
       - "gpu": forces OpenGL 3.3 Core GPU (raises RuntimeError if unavailable).
       - "cpu": forces vectorized CPU NumPy software renderer.
+    `lighting_mode`:
+      - "auto" (default): uses native Houdini `/obj` lights if any exist, else 3-point studio rig.
+      - "scene": strictly uses native Houdini `/obj` lights (Point/Spot/Distant/Sun/Area/Env/Ambient).
+      - "hybrid": native Houdini `/obj` lights + gentle studio ambient/rim fill.
+      - "studio": always uses built-in 3-point studio lighting.
     """
     with np.errstate(all="ignore"):
         return _render_sop_studio_impl(
@@ -434,6 +687,7 @@ def render_sop_studio(
             exposure=exposure,
             backend=backend,
             shadow_res=shadow_res,
+            lighting_mode=lighting_mode,
         )
 
 
@@ -466,8 +720,9 @@ def _render_sop_studio_impl(
     exposure=1.05,
     backend="auto",
     shadow_res=None,
+    lighting_mode="auto",
 ):
-    global _LAST_BACKEND
+    global _LAST_BACKEND, _LAST_LIGHTING
     mesh = _extract_sop_mesh(
         sop_node, frame=frame, material_mode=material_mode,
         double_sided=double_sided, wire_radius=wire_radius
@@ -517,7 +772,9 @@ def _render_sop_studio_impl(
     tan_half_x = tan_half_y * aspect
     near = max(0.02, min(dist * 0.005, 0.4))
 
-    # 3-Point Studio Light Directions relative to camera view yaw
+    # -----------------------------------------------------------------
+    # Resolve Lighting Rig: Native Houdini /obj Lights vs 3-Point Studio
+    # -----------------------------------------------------------------
     cam_yaw_deg = math.degrees(math.atan2(float(-cam_f[0]), float(-cam_f[2])))
     light_base = cam_yaw_deg if cam_pos is not None else cam_angles[0]
     key_az = math.radians(light_base + 42.0)
@@ -547,6 +804,89 @@ def _render_sop_studio_impl(
     ], dtype=np.float32)
     rim_dir /= np.linalg.norm(rim_dir)
 
+    lmode = (lighting_mode or "auto").strip().lower()
+    scene_info = extract_scene_lights() if lmode in ("auto", "scene", "hybrid") else {"total_count": 0, "lights": [], "has_env": False, "has_amb": False}
+    use_scene = (lmode in ("scene", "hybrid")) or (lmode == "auto" and scene_info["total_count"] > 0)
+
+    if use_scene:
+        lights_list = [dict(lt) for lt in scene_info["lights"]]
+        _LAST_LIGHTING = "hybrid" if lmode == "hybrid" else "scene"
+
+        # Environment & ambient from native envlight / ambient nodes
+        if scene_info["has_env"]:
+            env_sky_col = (scene_info["env_color"] * 0.34).astype(np.float32)
+            env_gnd_col = (scene_info["env_color"] * 0.09).astype(np.float32)
+        else:
+            # Subtle night/interior floor so unlit faces aren't pure flat 0 when hybrid/auto
+            base_a = 0.10 if lmode == "hybrid" else 0.03
+            env_sky_col = np.array([0.74, 0.82, 0.98], dtype=np.float32) * base_a
+            env_gnd_col = np.array([0.18, 0.17, 0.21], dtype=np.float32) * base_a
+        flat_amb_col = scene_info["amb_color"].astype(np.float32)
+
+        if lmode == "hybrid":
+            # Add gentle studio rim fill so silhouette reads cleanly alongside native scene lights
+            if len(lights_list) < 16:
+                lights_list.append({
+                    "name": "_studio_rim",
+                    "kind": 0,
+                    "pos": np.zeros(3, dtype=np.float32),
+                    "dir": rim_dir,
+                    "color": np.array([0.95, 0.98, 1.0], dtype=np.float32) * (rim_intensity * 0.28),
+                    "atten_type": 0,
+                    "atten_radius": 1.0,
+                    "cos_inner": 1.0,
+                    "cos_outer": -2.0,
+                    "casts_shadow": False,
+                    "is_shadow_caster": False,
+                    "power_score": 0.0,
+                })
+
+        # Select primary shadow-casting light (prefer Distant/Sun, else brightest Spot/Point)
+        has_shadow = False
+        shadow_dir = key_dir
+        best_sc_idx = -1
+        for idx, lt in enumerate(lights_list):
+            if lt.get("casts_shadow"):
+                best_sc_idx = idx
+                break
+        if best_sc_idx >= 0:
+            has_shadow = True
+            lights_list[best_sc_idx]["is_shadow_caster"] = True
+            sc_lt = lights_list[best_sc_idx]
+            if sc_lt["kind"] == 0:
+                shadow_dir = sc_lt["dir"]
+            else:
+                v_to_l = sc_lt["pos"] - center
+                vlen = float(np.linalg.norm(v_to_l))
+                shadow_dir = (v_to_l / vlen).astype(np.float32) if vlen > 1e-4 else key_dir
+    else:
+        _LAST_LIGHTING = "studio"
+        has_shadow = True
+        shadow_dir = key_dir
+        env_sky_col = np.array([0.74, 0.82, 0.98], dtype=np.float32) * ambient_intensity
+        env_gnd_col = np.array([0.18, 0.17, 0.21], dtype=np.float32) * ambient_intensity
+        flat_amb_col = np.zeros(3, dtype=np.float32)
+        lights_list = [
+            {
+                "name": "_studio_key", "kind": 0, "pos": np.zeros(3, dtype=np.float32), "dir": key_dir,
+                "color": np.array([1.0, 0.96, 0.90], dtype=np.float32) * key_intensity,
+                "atten_type": 0, "atten_radius": 1.0, "cos_inner": 1.0, "cos_outer": -2.0,
+                "casts_shadow": True, "is_shadow_caster": True,
+            },
+            {
+                "name": "_studio_fill", "kind": 0, "pos": np.zeros(3, dtype=np.float32), "dir": fill_dir,
+                "color": np.array([0.76, 0.88, 1.0], dtype=np.float32) * fill_intensity,
+                "atten_type": 0, "atten_radius": 1.0, "cos_inner": 1.0, "cos_outer": -2.0,
+                "casts_shadow": False, "is_shadow_caster": False,
+            },
+            {
+                "name": "_studio_rim", "kind": 0, "pos": np.zeros(3, dtype=np.float32), "dir": rim_dir,
+                "color": np.array([0.95, 0.98, 1.0], dtype=np.float32) * rim_intensity,
+                "atten_type": 0, "atten_radius": 1.0, "cos_inner": 1.0, "cos_outer": -2.0,
+                "casts_shadow": False, "is_shadow_caster": False,
+            },
+        ]
+
     # -----------------------------------------------------------------
     # Fast Path: Hardware-Accelerated OpenGL 3.3 Core GPU Renderer
     # -----------------------------------------------------------------
@@ -561,11 +901,10 @@ def _render_sop_studio_impl(
                     eye=eye, cam_r=cam_r, cam_u=cam_u, cam_f=cam_f,
                     tan_half_x=tan_half_x, tan_half_y=tan_half_y, near=near, dist=dist,
                     center=center, radius=radius,
-                    key_dir=key_dir, fill_dir=fill_dir, rim_dir=rim_dir,
+                    lights_list=lights_list, shadow_dir=shadow_dir, has_shadow=has_shadow,
+                    env_sky_col=env_sky_col, env_gnd_col=env_gnd_col, flat_amb_col=flat_amb_col,
                     double_sided=double_sided, add_floor=add_floor, floor_y=floor_y,
                     bg_top=bg_top, bg_bot=bg_bot, floor_color=floor_color, floor_grid=floor_grid,
-                    key_intensity=key_intensity, fill_intensity=fill_intensity,
-                    rim_intensity=rim_intensity, ambient_intensity=ambient_intensity,
                     exposure=exposure,
                     sm_size=int(shadow_res) if shadow_res is not None else 1536,
                 )
@@ -624,9 +963,13 @@ def _render_sop_studio_impl(
     sx2 = (cx_p[tris[:, 2]] * inv_z2 / tan_half_x * 0.5 + 0.5) * W
     sy2 = (0.5 - cy_p[tris[:, 2]] * inv_z2 / tan_half_y * 0.5) * H
 
-    sm_data = _rasterize_shadow_map(
-        v0, v1, v2, key_dir, center, radius,
-        sm_size=int(shadow_res) if shadow_res is not None else 768,
+    sm_data = (
+        _rasterize_shadow_map(
+            v0, v1, v2, shadow_dir, center, radius,
+            sm_size=int(shadow_res) if shadow_res is not None else 768,
+        )
+        if has_shadow
+        else None
     )
 
     zbuf = np.full((H, W), 1e9, dtype=np.float32)
@@ -699,7 +1042,7 @@ def _render_sop_studio_impl(
             fl_dist = np.linalg.norm(fl_pos[:, [0, 2]] - center[[0, 2]], axis=1)
             fade = np.exp(-((fl_dist / (radius * 4.8)) ** 2))
 
-            fl_sh = _sample_shadow_pcf(fl_pos, sm_data, bias=radius * 0.012)
+            fl_sh = _sample_shadow_pcf(fl_pos, sm_data, bias=radius * 0.012) if sm_data is not None else np.ones(len(fl_pos), dtype=np.float32)
             fl_ao = 0.55 + 0.45 * np.clip(fl_dist / max(radius * 1.15, 0.1), 0.0, 1.0)
 
             fl_albedo = np.array(floor_color, dtype=np.float32)[None, :]
@@ -710,10 +1053,12 @@ def _render_sop_studio_impl(
                 line = ((gx < 0.015) | (gz < 0.015)).astype(np.float32)[:, None]
                 fl_albedo = fl_albedo * (1.0 - 0.25 * line) + np.array([[0.30, 0.33, 0.40]], dtype=np.float32) * (0.25 * line)
 
-            fl_lit = (
-                ambient_intensity * fl_ao[:, None] * np.array([[0.90, 0.94, 1.05]], dtype=np.float32)
-                + key_intensity * 0.35 * max(0.0, float(key_dir[1])) * (0.35 + 0.65 * fl_sh[:, None])
-            )
+            fl_lit = (env_sky_col[None, :] * 1.25 + flat_amb_col[None, :]) * fl_ao[:, None]
+            for lt in lights_list:
+                L_fl, rad_fl = _eval_light_cpu(lt, fl_pos)
+                ndotl_fl = np.maximum(0.0, L_fl[:, 1:2])
+                lsh_fl = (0.35 + 0.65 * fl_sh[:, None]) if lt.get("is_shadow_caster") else 1.0
+                fl_lit = fl_lit + rad_fl * (0.36 * ndotl_fl * lsh_fl)
             fl_col = fl_albedo * fl_lit
             img[hit_fl] = img[hit_fl] * (1.0 - fade[:, None]) + fl_col * fade[:, None]
 
@@ -730,54 +1075,35 @@ def _render_sop_studio_impl(
         coat = coat_t[tid][:, None]
         ao = ssao[hit_mesh][:, None]
 
-        sh = _sample_shadow_pcf(wpos, sm_data, bias=radius * 0.014)[:, None]
-
-        fill_az = math.radians(light_base - 62.0)
-        fill_el = math.radians(24.0)
-        fill_dir = np.array([
-            math.cos(fill_el) * math.sin(fill_az),
-            math.sin(fill_el),
-            math.cos(fill_el) * math.cos(fill_az),
-        ], dtype=np.float32)
-        fill_dir /= np.linalg.norm(fill_dir)
-
-        rim_az = math.radians(light_base + 158.0)
-        rim_el = math.radians(36.0)
-        rim_dir = np.array([
-            math.cos(rim_el) * math.sin(rim_az),
-            math.sin(rim_el),
-            math.cos(rim_el) * math.cos(rim_az),
-        ], dtype=np.float32)
-        rim_dir /= np.linalg.norm(rim_dir)
-
-        lights = [
-            (key_dir, np.array([1.0, 0.96, 0.90], dtype=np.float32) * key_intensity, sh),
-            (fill_dir, np.array([0.76, 0.88, 1.0], dtype=np.float32) * fill_intensity, 1.0),
-            (rim_dir, np.array([0.95, 0.98, 1.0], dtype=np.float32) * rim_intensity, 1.0),
-        ]
+        sh = (
+            _sample_shadow_pcf(wpos, sm_data, bias=radius * 0.014)[:, None]
+            if sm_data is not None
+            else np.ones((len(wpos), 1), dtype=np.float32)
+        )
 
         ndotv = np.clip(np.sum(N * V, axis=1, keepdims=True), 0.001, 1.0)
         F0 = 0.04 * (1.0 - metal) + albedo * metal
         fresnel = F0 + (1.0 - F0) * ((1.0 - ndotv) ** 5)
 
         hemi = np.clip(N[:, 1:2] * 0.5 + 0.5, 0.0, 1.0)
-        sky_col = np.array([[0.74, 0.82, 0.98]], dtype=np.float32)
-        gnd_col = np.array([[0.18, 0.17, 0.21]], dtype=np.float32)
-        env_amb = (gnd_col * (1.0 - hemi) + sky_col * hemi) * ambient_intensity
+        sky_c = env_sky_col[None, :]
+        gnd_c = env_gnd_col[None, :]
+        env_amb = (gnd_c * (1.0 - hemi) + sky_c * hemi) + flat_amb_col[None, :]
 
         R = 2.0 * ndotv * N - V
         r_y = R[:, 1:2]
         sb_band = np.exp(-((r_y - 0.58) / (0.16 + rough * 0.40)) ** 2)
         sb_horz = np.exp(-((r_y + 0.08) / (0.12 + rough * 0.30)) ** 2) * 0.22
-        env_spec = (sky_col * (0.18 + 1.35 * sb_band) + gnd_col * (0.28 + sb_horz)) * (1.0 - rough * 0.55)
+        env_spec = (sky_c * (0.64 + 4.82 * sb_band) + gnd_c * (1.0 + 3.57 * sb_horz)) * (1.0 - rough * 0.55)
 
         col = (albedo * (1.0 - metal) * env_amb + fresnel * env_spec * (0.32 + 0.58 * metal)) * ao
 
         spec_pow = np.clip(2.0 / np.maximum(rough ** 2, 0.015) - 2.0, 4.0, 220.0)
         spec_norm = (spec_pow + 8.0) / (8.0 * math.pi)
-        for Ldir, Lcol, Lsh in lights:
-            ndotl = np.clip(np.sum(N * Ldir[None, :], axis=1, keepdims=True), 0.0, 1.0)
-            Hvec = V + Ldir[None, :]
+        for lt in lights_list:
+            Ldir, Lrad = _eval_light_cpu(lt, wpos)
+            ndotl = np.clip(np.sum(N * Ldir, axis=1, keepdims=True), 0.0, 1.0)
+            Hvec = V + Ldir
             Hvec = Hvec / np.maximum(np.linalg.norm(Hvec, axis=1, keepdims=True), 1e-8)
             ndoth = np.clip(np.sum(N * Hvec, axis=1, keepdims=True), 0.0, 1.0)
 
@@ -787,7 +1113,8 @@ def _render_sop_studio_impl(
                 cc_spec = coat * 0.14 * ((1.0 - ndotv) ** 3 + 0.25) * (ndoth ** 96.0) * 14.0
                 spec = spec + cc_spec
 
-            col += (diff + spec) * Lcol[None, :] * ndotl * Lsh
+            Lsh = sh if lt.get("is_shadow_caster") else 1.0
+            col += (diff + spec) * Lrad * ndotl * Lsh
 
         img[hit_mesh] = col
 
