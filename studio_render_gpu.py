@@ -850,6 +850,7 @@ def get_gpu_info():
             "vendor": ctx.vendor,
             "renderer": ctx.renderer,
             "version": ctx.version,
+            "max_tex_size": int(getattr(ctx, "max_tex_size", 8192) or 8192),
             "error": None,
         }
     return {
@@ -857,5 +858,6 @@ def get_gpu_info():
         "vendor": "",
         "renderer": "",
         "version": "",
+        "max_tex_size": 0,
         "error": _GPU_INIT_ERROR or "Unavailable",
     }
