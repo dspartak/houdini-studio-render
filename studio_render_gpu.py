@@ -1,0 +1,766 @@
+"""
+OpenGL 3.3 Core GPU Backend for Houdini Studio Render (`studio_render_gpu.py`).
+
+Uses only libraries shipped natively with SideFX Houdini 20.5 (`hutil.Qt` / `PySide2` + `OpenGL.GL` + `numpy`):
+  - Zero third-party pip dependencies
+  - Works in both headless `hython` scripts and live Houdini UI (saves/restores active Qt OpenGL context)
+  - 3-Pass Hardware-Accelerated Deferred PBR Pipeline matching CPU `studio_render.py`:
+      Pass 1: Orthographic Key-Light Shadow Map (`GL_DEPTH_COMPONENT32F`, default 1536x1536)
+      Pass 2: Perspective MRT G-Buffer (`Albedo+Rough`, `Normal+Metal`, `LinearDepth+Coat+Hit`)
+      Pass 3: Fullscreen Deferred PBR + 3x3 PCF Soft Shadows + 12-tap SSAO + Studio Floor Grid + ACES Filmic
+"""
+
+import ctypes
+import math
+import sys
+import numpy as np
+
+
+_SHADOW_VERT = r"""
+#version 330 core
+layout(location = 0) in vec3 in_pos;
+
+uniform vec3 u_sm_eye;
+uniform vec3 u_sm_r;
+uniform vec3 u_sm_u;
+uniform vec3 u_sm_f;
+uniform float u_sm_inv_ext;
+uniform float u_sm_zfar;
+
+void main() {
+    vec3 d = in_pos - u_sm_eye;
+    float lx = dot(d, u_sm_r) * u_sm_inv_ext;
+    float ly = dot(d, u_sm_u) * u_sm_inv_ext;
+    float lz = dot(d, u_sm_f);
+    // Map linear depth [0, u_sm_zfar] -> NDC z [-1, 1] -> depth texture [0, 1]
+    float ndc_z = (lz / u_sm_zfar) * 2.0 - 1.0;
+    gl_Position = vec4(lx, ly, ndc_z, 1.0);
+}
+"""
+
+_SHADOW_FRAG = r"""
+#version 330 core
+void main() {
+    // Hardware writes gl_FragCoord.z into GL_DEPTH_COMPONENT32F automatically
+}
+"""
+
+
+_GBUF_VERT = r"""
+#version 330 core
+layout(location = 0) in vec3 in_pos;
+layout(location = 1) in vec3 in_nrm;
+layout(location = 2) in vec3 in_albedo;
+layout(location = 3) in vec3 in_pbr; // x=rough, y=metal, z=coat
+
+uniform vec3 u_eye;
+uniform vec3 u_cam_r;
+uniform vec3 u_cam_u;
+uniform vec3 u_cam_f;
+uniform float u_tan_x;
+uniform float u_tan_y;
+uniform float u_near;
+uniform float u_far;
+
+out vec3 v_wpos;
+out vec3 v_nrm;
+out vec3 v_albedo;
+out vec3 v_pbr;
+out float v_lin_z;
+
+void main() {
+    vec3 rel = in_pos - u_eye;
+    float cx = dot(rel, u_cam_r);
+    float cy = dot(rel, u_cam_u);
+    float cz = dot(rel, u_cam_f);
+
+    float A = (u_far + u_near) / (u_far - u_near);
+    float B = (-2.0 * u_far * u_near) / (u_far - u_near);
+
+    v_wpos = in_pos;
+    v_nrm = in_nrm;
+    v_albedo = in_albedo;
+    v_pbr = in_pbr;
+    v_lin_z = cz;
+
+    gl_Position = vec4(cx / u_tan_x, cy / u_tan_y, A * cz + B, cz);
+}
+"""
+
+_GBUF_FRAG = r"""
+#version 330 core
+in vec3 v_wpos;
+in vec3 v_nrm;
+in vec3 v_albedo;
+in vec3 v_pbr;
+in float v_lin_z;
+
+uniform vec3 u_eye;
+uniform int u_double_sided;
+
+layout(location = 0) out vec4 out_albedo_rough;
+layout(location = 1) out vec4 out_nrm_metal;
+layout(location = 2) out vec4 out_depth_coat_hit;
+
+void main() {
+    vec3 N = normalize(v_nrm);
+    vec3 V = u_eye - v_wpos;
+    float ndv = dot(N, V);
+    if (u_double_sided != 0) {
+        if (ndv < 0.0) N = -N;
+    } else {
+        if (ndv <= -1e-5) discard;
+    }
+    out_albedo_rough = vec4(v_albedo, v_pbr.x);
+    out_nrm_metal    = vec4(N, v_pbr.y);
+    out_depth_coat_hit = vec4(v_lin_z, v_pbr.z, 1.0, 1.0);
+}
+"""
+
+
+_DEFERRED_VERT = r"""
+#version 330 core
+out vec2 v_uv;
+void main() {
+    // Fullscreen triangle covering [-1, 1]^2
+    vec2 pos = vec2((gl_VertexID == 1) ? 3.0 : -1.0, (gl_VertexID == 2) ? 3.0 : -1.0);
+    v_uv = pos * 0.5 + 0.5;
+    gl_Position = vec4(pos, 0.0, 1.0);
+}
+"""
+
+_DEFERRED_FRAG = r"""
+#version 330 core
+in vec2 v_uv;
+out vec4 frag_color;
+
+uniform sampler2D u_tex_albedo_rough;
+uniform sampler2D u_tex_nrm_metal;
+uniform sampler2D u_tex_depth_coat_hit;
+uniform sampler2D u_tex_shadow;
+
+uniform vec2 u_res;
+uniform vec3 u_eye;
+uniform vec3 u_cam_r;
+uniform vec3 u_cam_u;
+uniform vec3 u_cam_f;
+uniform float u_tan_x;
+uniform float u_tan_y;
+uniform float u_near;
+
+uniform vec3 u_center;
+uniform float u_radius;
+uniform int u_add_floor;
+uniform float u_floor_y;
+uniform vec3 u_bg_top;
+uniform vec3 u_bg_bot;
+uniform vec3 u_floor_color;
+uniform int u_floor_grid;
+
+uniform vec3 u_key_dir;
+uniform vec3 u_fill_dir;
+uniform vec3 u_rim_dir;
+uniform float u_key_int;
+uniform float u_fill_int;
+uniform float u_rim_int;
+uniform float u_amb_int;
+uniform float u_exposure;
+
+uniform vec3 u_sm_eye;
+uniform vec3 u_sm_r;
+uniform vec3 u_sm_u;
+uniform vec3 u_sm_f;
+uniform float u_sm_inv_ext;
+uniform float u_sm_zfar;
+uniform float u_sm_size;
+
+uniform float u_ssao_radius_px;
+uniform float u_ssao_range;
+uniform float u_ssao_strength;
+
+const float PI = 3.14159265359;
+
+float sample_shadow_pcf(vec3 wpos, float bias) {
+    vec3 d = wpos - u_sm_eye;
+    float lx = dot(d, u_sm_r) * u_sm_inv_ext;
+    float ly = dot(d, u_sm_u) * u_sm_inv_ext;
+    float lz = dot(d, u_sm_f);
+
+    float u = lx * 0.5 + 0.5;
+    float v = ly * 0.5 + 0.5;
+    float margin = 1.5 / u_sm_size;
+    if (u < margin || u > 1.0 - margin || v < margin || v > 1.0 - margin) {
+        return 1.0;
+    }
+    float texel = 1.0 / u_sm_size;
+    float lit = 0.0;
+    for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+            float sm_d = texture(u_tex_shadow, vec2(u, v) + vec2(float(dx), float(dy)) * texel).r * u_sm_zfar;
+            lit += (lz - bias <= sm_d) ? 1.0 : 0.0;
+        }
+    }
+    return lit * (1.0 / 9.0);
+}
+
+float compute_ssao(vec2 uv, float depth) {
+    float r = u_ssao_radius_px;
+    float r07 = floor(r * 0.7);
+    float r2 = r * 2.0;
+    vec2 inv_res = 1.0 / u_res;
+    vec2 offs[12] = vec2[12](
+        vec2( r,  0.0), vec2(-r,  0.0), vec2(0.0,  r), vec2(0.0, -r),
+        vec2( r07,  r07), vec2(-r07,  r07), vec2( r07, -r07), vec2(-r07, -r07),
+        vec2( r2,  0.0), vec2(-r2,  0.0), vec2(0.0,  r2), vec2(0.0, -r2)
+    );
+    float rng = u_ssao_range;
+    float occ = 0.0;
+    for (int i = 0; i < 12; i++) {
+        vec2 suv = clamp(uv + offs[i] * inv_res, vec2(0.0005), vec2(0.9995));
+        vec4 sd = texture(u_tex_depth_coat_hit, suv);
+        float sdepth = (sd.z > 0.5) ? sd.x : 1e9;
+        float diff = depth - sdepth;
+        if (diff > rng * 0.04 && diff < rng * 2.5) {
+            occ += clamp((diff - rng * 0.04) / rng, 0.0, 1.0);
+        }
+    }
+    occ *= (1.0 / 12.0);
+    return clamp(1.0 - occ * u_ssao_strength * 1.85, 0.30, 1.0);
+}
+
+vec3 aces_tonemap(vec3 rgb) {
+    vec3 x = max(rgb, vec3(0.0));
+    vec3 mapped = (x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14);
+    return clamp(mapped, vec3(0.0), vec3(1.0));
+}
+
+void main() {
+    float u_ndc = v_uv.x * 2.0 - 1.0;
+    float v_ndc = v_uv.y * 2.0 - 1.0;
+
+    vec3 ray_step = (u_ndc * u_tan_x) * u_cam_r + (v_ndc * u_tan_y) * u_cam_u + u_cam_f;
+    vec3 ray_dir = normalize(ray_step);
+
+    // Studio backdrop gradient + soft radial vignette
+    float t_bg = clamp((v_ndc + 1.0) * 0.5, 0.0, 1.0);
+    float rad_vig = clamp(1.0 - 0.24 * (u_ndc * u_ndc + v_ndc * v_ndc), 0.65, 1.0);
+    vec3 col = mix(u_bg_bot, u_bg_top, t_bg) * rad_vig;
+
+    vec4 dch = texture(u_tex_depth_coat_hit, v_uv);
+    bool hit_mesh = (dch.z > 0.5);
+
+    if (!hit_mesh) {
+        if (u_add_floor != 0 && ray_step.y < -1e-5) {
+            float t_fl = (u_floor_y - u_eye.y) / ray_step.y;
+            if (t_fl > u_near && t_fl < u_radius * 16.0) {
+                vec3 fl_pos = u_eye + t_fl * ray_step;
+                float fl_dist = length(fl_pos.xz - u_center.xz);
+                float fade = exp(-pow(fl_dist / (u_radius * 4.8), 2.0));
+
+                float fl_sh = sample_shadow_pcf(fl_pos, u_radius * 0.012);
+                float fl_ao = 0.55 + 0.45 * clamp(fl_dist / max(u_radius * 1.15, 0.1), 0.0, 1.0);
+
+                vec3 fl_albedo = u_floor_color;
+                if (u_floor_grid != 0) {
+                    float g_step = max(0.25, floor(u_radius * 0.35 * 100.0 + 0.5) / 100.0);
+                    float gx = abs(fract(fl_pos.x / g_step + 0.5) - 0.5);
+                    float gz = abs(fract(fl_pos.z / g_step + 0.5) - 0.5);
+                    float line = (gx < 0.015 || gz < 0.015) ? 1.0 : 0.0;
+                    fl_albedo = mix(fl_albedo, vec3(0.30, 0.33, 0.40), 0.25 * line);
+                }
+
+                vec3 fl_lit = u_amb_int * fl_ao * vec3(0.90, 0.94, 1.05)
+                            + vec3(u_key_int * 0.35 * max(0.0, u_key_dir.y) * (0.35 + 0.65 * fl_sh));
+                vec3 fl_col = fl_albedo * fl_lit;
+                col = mix(col, fl_col, fade);
+            }
+        }
+    } else {
+        vec4 ar = texture(u_tex_albedo_rough, v_uv);
+        vec4 nm = texture(u_tex_nrm_metal, v_uv);
+
+        vec3 albedo = ar.rgb;
+        float rough = clamp(ar.a, 0.04, 1.0);
+        vec3 N = normalize(nm.rgb);
+        float metal = clamp(nm.a, 0.0, 1.0);
+        float z_m = dch.x;
+        float coat = clamp(dch.y, 0.0, 1.0);
+
+        vec3 wpos = u_eye + z_m * ray_step;
+        vec3 V = -ray_dir;
+        float ao = compute_ssao(v_uv, z_m);
+        float sh = sample_shadow_pcf(wpos, u_radius * 0.014);
+
+        float ndotv = clamp(dot(N, V), 0.001, 1.0);
+        vec3 F0 = mix(vec3(0.04), albedo, metal);
+        vec3 fresnel = F0 + (vec3(1.0) - F0) * pow(1.0 - ndotv, 5.0);
+
+        float hemi = clamp(N.y * 0.5 + 0.5, 0.0, 1.0);
+        vec3 sky_col = vec3(0.74, 0.82, 0.98);
+        vec3 gnd_col = vec3(0.18, 0.17, 0.21);
+        vec3 env_amb = mix(gnd_col, sky_col, hemi) * u_amb_int;
+
+        vec3 R = 2.0 * ndotv * N - V;
+        float r_y = R.y;
+        float sb_band = exp(-pow((r_y - 0.58) / (0.16 + rough * 0.40), 2.0));
+        float sb_horz = exp(-pow((r_y + 0.08) / (0.12 + rough * 0.30), 2.0)) * 0.22;
+        vec3 env_spec = (sky_col * (0.18 + 1.35 * sb_band) + gnd_col * (0.28 + sb_horz)) * (1.0 - rough * 0.55);
+
+        col = (albedo * (1.0 - metal) * env_amb + fresnel * env_spec * (0.32 + 0.58 * metal)) * ao;
+
+        float spec_pow = clamp(2.0 / max(rough * rough, 0.015) - 2.0, 4.0, 220.0);
+        float spec_norm = (spec_pow + 8.0) / (8.0 * PI);
+
+        vec3 l_dirs[3] = vec3[3](u_key_dir, u_fill_dir, u_rim_dir);
+        vec3 l_cols[3] = vec3[3](
+            vec3(1.0, 0.96, 0.90) * u_key_int,
+            vec3(0.76, 0.88, 1.0) * u_fill_int,
+            vec3(0.95, 0.98, 1.0) * u_rim_int
+        );
+        float l_shs[3] = float[3](sh, 1.0, 1.0);
+
+        for (int li = 0; li < 3; li++) {
+            vec3 L = l_dirs[li];
+            float ndotl = clamp(dot(N, L), 0.0, 1.0);
+            if (ndotl <= 0.0) continue;
+            vec3 Hvec = normalize(V + L);
+            float ndoth = clamp(dot(N, Hvec), 0.0, 1.0);
+
+            vec3 diff = albedo * (1.0 - metal) / PI;
+            vec3 spec = fresnel * spec_norm * pow(ndoth, spec_pow) * 0.65;
+            if (coat > 0.01) {
+                float cc = coat * 0.14 * (pow(1.0 - ndotv, 3.0) + 0.25) * pow(ndoth, 96.0) * 14.0;
+                spec += vec3(cc);
+            }
+            col += (diff + spec) * l_cols[li] * ndotl * l_shs[li];
+        }
+    }
+
+    col = aces_tonemap(col * u_exposure);
+    col = pow(clamp(col, vec3(0.0), vec3(1.0)), vec3(1.0 / 2.2));
+    frag_color = vec4(col, 1.0);
+}
+"""
+
+
+def _compile_shader(GL, src, shader_type):
+    sh = GL.glCreateShader(shader_type)
+    GL.glShaderSource(sh, src)
+    GL.glCompileShader(sh)
+    ok = GL.glGetShaderiv(sh, GL.GL_COMPILE_STATUS)
+    if not ok:
+        log = GL.glGetShaderInfoLog(sh)
+        if isinstance(log, bytes):
+            log = log.decode("utf-8", "replace")
+        GL.glDeleteShader(sh)
+        raise RuntimeError(f"GLSL compile error:\n{log}")
+    return sh
+
+
+def _link_program(GL, vert_src, frag_src):
+    vs = _compile_shader(GL, vert_src, GL.GL_VERTEX_SHADER)
+    fs = _compile_shader(GL, frag_src, GL.GL_FRAGMENT_SHADER)
+    prog = GL.glCreateProgram()
+    GL.glAttachShader(prog, vs)
+    GL.glAttachShader(prog, fs)
+    GL.glLinkProgram(prog)
+    ok = GL.glGetProgramiv(prog, GL.GL_LINK_STATUS)
+    GL.glDeleteShader(vs)
+    GL.glDeleteShader(fs)
+    if not ok:
+        log = GL.glGetProgramInfoLog(prog)
+        if isinstance(log, bytes):
+            log = log.decode("utf-8", "replace")
+        GL.glDeleteProgram(prog)
+        raise RuntimeError(f"GLSL link error:\n{log}")
+    return prog
+
+
+class _GPUStudioContext:
+    """Persistent offscreen OpenGL 3.3 Core context with cached shader programs & FBOs."""
+
+    def __init__(self):
+        QtGui = None
+        for mod_name in ("PySide2", "PySide6", "hutil.Qt"):
+            try:
+                m = __import__(mod_name, fromlist=["QtGui"])
+                if hasattr(m.QtGui, "QOpenGLContext") and hasattr(m.QtGui, "QOffscreenSurface"):
+                    QtGui = m.QtGui
+                    break
+            except Exception:
+                continue
+        if QtGui is None:
+            raise RuntimeError("No QtGui with QOpenGLContext/QOffscreenSurface found (PySide2/PySide6)")
+        from OpenGL import GL
+
+        self.QtGui = QtGui
+        self.GL = GL
+
+        self._app = QtGui.QGuiApplication.instance()
+        if self._app is None:
+            self._app = QtGui.QGuiApplication(sys.argv[:1])
+
+        prev_ctx = QtGui.QOpenGLContext.currentContext()
+        prev_surf = prev_ctx.surface() if prev_ctx is not None else None
+
+        fmt = QtGui.QSurfaceFormat()
+        fmt.setVersion(3, 3)
+        fmt.setProfile(QtGui.QSurfaceFormat.CoreProfile)
+        fmt.setRenderableType(QtGui.QSurfaceFormat.OpenGL)
+        fmt.setDepthBufferSize(24)
+
+        self.ctx = QtGui.QOpenGLContext()
+        self.ctx.setFormat(fmt)
+        if not self.ctx.create():
+            raise RuntimeError("Failed to create OpenGL 3.3 Core QOpenGLContext")
+
+        self.surface = QtGui.QOffscreenSurface()
+        self.surface.setFormat(self.ctx.format())
+        self.surface.create()
+        if not self.surface.isValid():
+            raise RuntimeError("Failed to create QOffscreenSurface")
+
+        if not self.ctx.makeCurrent(self.surface):
+            raise RuntimeError("Failed to activate offscreen OpenGL context")
+
+        try:
+            def _s(enum_val):
+                raw = GL.glGetString(enum_val)
+                return raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw or "")
+
+            self.vendor = _s(GL.GL_VENDOR)
+            self.renderer = _s(GL.GL_RENDERER)
+            self.version = _s(GL.GL_VERSION)
+
+            self.prog_shadow = _link_program(GL, _SHADOW_VERT, _SHADOW_FRAG)
+            self.prog_gbuf = _link_program(GL, _GBUF_VERT, _GBUF_FRAG)
+            self.prog_deferred = _link_program(GL, _DEFERRED_VERT, _DEFERRED_FRAG)
+
+            # Empty VAO for fullscreen triangle pass
+            self.fs_vao = int(GL.glGenVertexArrays(1))
+            self.mesh_vao = int(GL.glGenVertexArrays(1))
+            self.mesh_vbo = int(GL.glGenBuffers(1))
+
+            # Cached FBO state (reallocated lazily when dimensions change)
+            self._sm_size = 0
+            self._sm_fbo = 0
+            self._sm_tex = 0
+
+            self._fb_w = 0
+            self._fb_h = 0
+            self._gbuf_fbo = 0
+            self._gbuf_tex_ar = 0
+            self._gbuf_tex_nm = 0
+            self._gbuf_tex_dch = 0
+            self._gbuf_depth = 0
+
+            self._out_fbo = 0
+            self._out_tex = 0
+        finally:
+            self._restore_context(prev_ctx, prev_surf)
+
+    def _restore_context(self, prev_ctx, prev_surf):
+        try:
+            if prev_ctx is not None and prev_surf is not None:
+                prev_ctx.makeCurrent(prev_surf)
+            else:
+                self.ctx.doneCurrent()
+        except Exception:
+            try:
+                self.ctx.doneCurrent()
+            except Exception:
+                pass
+
+    def _ensure_shadow_fbo(self, sm_size):
+        GL = self.GL
+        if self._sm_size == sm_size and self._sm_fbo:
+            return
+        if self._sm_fbo:
+            GL.glDeleteFramebuffers(1, [self._sm_fbo])
+            GL.glDeleteTextures(1, [self._sm_tex])
+
+        self._sm_tex = int(GL.glGenTextures(1))
+        GL.glBindTexture(GL.GL_TEXTURE_2D, self._sm_tex)
+        GL.glTexImage2D(
+            GL.GL_TEXTURE_2D, 0, GL.GL_DEPTH_COMPONENT32F,
+            sm_size, sm_size, 0, GL.GL_DEPTH_COMPONENT, GL.GL_FLOAT, None,
+        )
+        GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MIN_FILTER, GL.GL_NEAREST)
+        GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MAG_FILTER, GL.GL_NEAREST)
+        GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_S, GL.GL_CLAMP_TO_EDGE)
+        GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_T, GL.GL_CLAMP_TO_EDGE)
+
+        self._sm_fbo = int(GL.glGenFramebuffers(1))
+        GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, self._sm_fbo)
+        GL.glFramebufferTexture2D(
+            GL.GL_FRAMEBUFFER, GL.GL_DEPTH_ATTACHMENT, GL.GL_TEXTURE_2D, self._sm_tex, 0
+        )
+        GL.glDrawBuffer(GL.GL_NONE)
+        GL.glReadBuffer(GL.GL_NONE)
+        status = GL.glCheckFramebufferStatus(GL.GL_FRAMEBUFFER)
+        if status != GL.GL_FRAMEBUFFER_COMPLETE:
+            raise RuntimeError(f"Shadow FBO incomplete: 0x{int(status):x}")
+        self._sm_size = sm_size
+
+    def _ensure_render_fbos(self, W, H):
+        GL = self.GL
+        if self._fb_w == W and self._fb_h == H and self._gbuf_fbo:
+            return
+        if self._gbuf_fbo:
+            GL.glDeleteFramebuffers(2, [self._gbuf_fbo, self._out_fbo])
+            GL.glDeleteTextures(5, [
+                self._gbuf_tex_ar, self._gbuf_tex_nm, self._gbuf_tex_dch, self._gbuf_depth, self._out_tex
+            ])
+
+        def _make_tex(internal_fmt, fmt, typ):
+            t = int(GL.glGenTextures(1))
+            GL.glBindTexture(GL.GL_TEXTURE_2D, t)
+            GL.glTexImage2D(GL.GL_TEXTURE_2D, 0, internal_fmt, W, H, 0, fmt, typ, None)
+            GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MIN_FILTER, GL.GL_NEAREST)
+            GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MAG_FILTER, GL.GL_NEAREST)
+            GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_S, GL.GL_CLAMP_TO_EDGE)
+            GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_T, GL.GL_CLAMP_TO_EDGE)
+            return t
+
+        self._gbuf_tex_ar = _make_tex(GL.GL_RGBA16F, GL.GL_RGBA, GL.GL_FLOAT)
+        self._gbuf_tex_nm = _make_tex(GL.GL_RGBA16F, GL.GL_RGBA, GL.GL_FLOAT)
+        self._gbuf_tex_dch = _make_tex(GL.GL_RGBA32F, GL.GL_RGBA, GL.GL_FLOAT)
+        self._gbuf_depth = _make_tex(GL.GL_DEPTH_COMPONENT32F, GL.GL_DEPTH_COMPONENT, GL.GL_FLOAT)
+
+        self._gbuf_fbo = int(GL.glGenFramebuffers(1))
+        GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, self._gbuf_fbo)
+        GL.glFramebufferTexture2D(GL.GL_FRAMEBUFFER, GL.GL_COLOR_ATTACHMENT0, GL.GL_TEXTURE_2D, self._gbuf_tex_ar, 0)
+        GL.glFramebufferTexture2D(GL.GL_FRAMEBUFFER, GL.GL_COLOR_ATTACHMENT1, GL.GL_TEXTURE_2D, self._gbuf_tex_nm, 0)
+        GL.glFramebufferTexture2D(GL.GL_FRAMEBUFFER, GL.GL_COLOR_ATTACHMENT2, GL.GL_TEXTURE_2D, self._gbuf_tex_dch, 0)
+        GL.glFramebufferTexture2D(GL.GL_FRAMEBUFFER, GL.GL_DEPTH_ATTACHMENT, GL.GL_TEXTURE_2D, self._gbuf_depth, 0)
+        GL.glDrawBuffers(3, [GL.GL_COLOR_ATTACHMENT0, GL.GL_COLOR_ATTACHMENT1, GL.GL_COLOR_ATTACHMENT2])
+        status = GL.glCheckFramebufferStatus(GL.GL_FRAMEBUFFER)
+        if status != GL.GL_FRAMEBUFFER_COMPLETE:
+            raise RuntimeError(f"G-Buffer FBO incomplete: 0x{int(status):x}")
+
+        self._out_tex = _make_tex(GL.GL_RGBA8, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE)
+        self._out_fbo = int(GL.glGenFramebuffers(1))
+        GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, self._out_fbo)
+        GL.glFramebufferTexture2D(GL.GL_FRAMEBUFFER, GL.GL_COLOR_ATTACHMENT0, GL.GL_TEXTURE_2D, self._out_tex, 0)
+        GL.glDrawBuffers(1, [GL.GL_COLOR_ATTACHMENT0])
+        status = GL.glCheckFramebufferStatus(GL.GL_FRAMEBUFFER)
+        if status != GL.GL_FRAMEBUFFER_COMPLETE:
+            raise RuntimeError(f"Output FBO incomplete: 0x{int(status):x}")
+
+        self._fb_w = W
+        self._fb_h = H
+
+    def render_mesh(
+        self,
+        P, tris, Cd, rough_t, metal_t, coat_t, fn,
+        W, H, ssaa,
+        eye, cam_r, cam_u, cam_f, tan_half_x, tan_half_y, near, dist,
+        center, radius,
+        key_dir, fill_dir, rim_dir,
+        double_sided, add_floor, floor_y, bg_top, bg_bot, floor_color, floor_grid,
+        key_intensity, fill_intensity, rim_intensity, ambient_intensity, exposure,
+        sm_size=1536,
+    ):
+        GL = self.GL
+        prev_ctx = self.QtGui.QOpenGLContext.currentContext()
+        prev_surf = prev_ctx.surface() if prev_ctx is not None else None
+        if not self.ctx.makeCurrent(self.surface):
+            raise RuntimeError("Could not make GPU OpenGL context current")
+
+        try:
+            self._ensure_shadow_fbo(sm_size)
+            self._ensure_render_fbos(W, H)
+
+            # Build flat-shaded interleaved VBO: (N_tris * 3, 12) float32
+            # [pos.xyz, nrm.xyz, albedo.rgb, rough, metal, coat]
+            n_tris = int(tris.shape[0])
+            n_verts = n_tris * 3
+            vdata = np.empty((n_tris, 3, 12), dtype=np.float32)
+            vdata[:, :, 0:3] = P[tris]
+            vdata[:, :, 3:6] = fn[:, None, :]
+            vdata[:, :, 6:9] = Cd[:, None, :]
+            vdata[:, :, 9] = rough_t[:, None]
+            vdata[:, :, 10] = metal_t[:, None]
+            vdata[:, :, 11] = coat_t[:, None]
+            vdata_flat = np.ascontiguousarray(vdata.reshape(n_verts, 12), dtype=np.float32)
+
+            GL.glBindVertexArray(self.mesh_vao)
+            GL.glBindBuffer(GL.GL_ARRAY_BUFFER, self.mesh_vbo)
+            GL.glBufferData(GL.GL_ARRAY_BUFFER, vdata_flat.nbytes, vdata_flat, GL.GL_STREAM_DRAW)
+
+            stride = 12 * 4
+            for loc, offset_floats in ((0, 0), (1, 3), (2, 6), (3, 9)):
+                GL.glEnableVertexAttribArray(loc)
+                GL.glVertexAttribPointer(loc, 3, GL.GL_FLOAT, GL.GL_FALSE, stride, ctypes.c_void_p(offset_floats * 4))
+
+            # Shadow map orthographic camera basis (matches CPU _rasterize_shadow_map)
+            ld = key_dir / max(float(np.linalg.norm(key_dir)), 1e-8)
+            sm_eye = (center + ld * (radius * 4.0)).astype(np.float32)
+            sm_f = center - sm_eye
+            sm_f = (sm_f / max(float(np.linalg.norm(sm_f)), 1e-8)).astype(np.float32)
+            up_ref = np.array([0.0, 1.0, 0.0], dtype=np.float32)
+            sm_r = np.cross(sm_f, up_ref)
+            rn = float(np.linalg.norm(sm_r))
+            sm_r = (np.array([1.0, 0.0, 0.0], dtype=np.float32) if rn < 1e-6 else (sm_r / rn).astype(np.float32))
+            sm_u = np.cross(sm_r, sm_f).astype(np.float32)
+            sm_inv_ext = float(1.0 / max(radius * 1.45, 1e-4))
+            sm_zfar = float(max(radius * 9.0, 1.0))
+
+            # ----------------------------------------------------------
+            # PASS 1: Key-Light Shadow Map (Depth Only)
+            # ----------------------------------------------------------
+            GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, self._sm_fbo)
+            GL.glViewport(0, 0, sm_size, sm_size)
+            GL.glEnable(GL.GL_DEPTH_TEST)
+            GL.glDepthFunc(GL.GL_LESS)
+            GL.glDisable(GL.GL_CULL_FACE)
+            GL.glDisable(GL.GL_BLEND)
+            GL.glClearDepth(1.0)
+            GL.glClear(GL.GL_DEPTH_BUFFER_BIT)
+
+            GL.glUseProgram(self.prog_shadow)
+            GL.glUniform3f(GL.glGetUniformLocation(self.prog_shadow, "u_sm_eye"), float(sm_eye[0]), float(sm_eye[1]), float(sm_eye[2]))
+            GL.glUniform3f(GL.glGetUniformLocation(self.prog_shadow, "u_sm_r"), float(sm_r[0]), float(sm_r[1]), float(sm_r[2]))
+            GL.glUniform3f(GL.glGetUniformLocation(self.prog_shadow, "u_sm_u"), float(sm_u[0]), float(sm_u[1]), float(sm_u[2]))
+            GL.glUniform3f(GL.glGetUniformLocation(self.prog_shadow, "u_sm_f"), float(sm_f[0]), float(sm_f[1]), float(sm_f[2]))
+            GL.glUniform1f(GL.glGetUniformLocation(self.prog_shadow, "u_sm_inv_ext"), sm_inv_ext)
+            GL.glUniform1f(GL.glGetUniformLocation(self.prog_shadow, "u_sm_zfar"), sm_zfar)
+
+            GL.glDrawArrays(GL.GL_TRIANGLES, 0, n_verts)
+
+            # ----------------------------------------------------------
+            # PASS 2: Perspective Camera G-Buffer (MRT)
+            # ----------------------------------------------------------
+            far_clip = float(max(dist * 10.0, radius * 32.0, near + 10.0))
+
+            GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, self._gbuf_fbo)
+            GL.glViewport(0, 0, W, H)
+            GL.glEnable(GL.GL_DEPTH_TEST)
+            GL.glDepthFunc(GL.GL_LESS)
+            GL.glDisable(GL.GL_CULL_FACE)
+            GL.glClearColor(0.0, 0.0, 0.0, 0.0)
+            GL.glClearDepth(1.0)
+            GL.glClear(GL.GL_COLOR_BUFFER_BIT | GL.GL_DEPTH_BUFFER_BIT)
+
+            GL.glUseProgram(self.prog_gbuf)
+            GL.glUniform3f(GL.glGetUniformLocation(self.prog_gbuf, "u_eye"), float(eye[0]), float(eye[1]), float(eye[2]))
+            GL.glUniform3f(GL.glGetUniformLocation(self.prog_gbuf, "u_cam_r"), float(cam_r[0]), float(cam_r[1]), float(cam_r[2]))
+            GL.glUniform3f(GL.glGetUniformLocation(self.prog_gbuf, "u_cam_u"), float(cam_u[0]), float(cam_u[1]), float(cam_u[2]))
+            GL.glUniform3f(GL.glGetUniformLocation(self.prog_gbuf, "u_cam_f"), float(cam_f[0]), float(cam_f[1]), float(cam_f[2]))
+            GL.glUniform1f(GL.glGetUniformLocation(self.prog_gbuf, "u_tan_x"), float(tan_half_x))
+            GL.glUniform1f(GL.glGetUniformLocation(self.prog_gbuf, "u_tan_y"), float(tan_half_y))
+            GL.glUniform1f(GL.glGetUniformLocation(self.prog_gbuf, "u_near"), float(near))
+            GL.glUniform1f(GL.glGetUniformLocation(self.prog_gbuf, "u_far"), far_clip)
+            GL.glUniform1i(GL.glGetUniformLocation(self.prog_gbuf, "u_double_sided"), 1 if double_sided else 0)
+
+            GL.glDrawArrays(GL.GL_TRIANGLES, 0, n_verts)
+
+            # ----------------------------------------------------------
+            # PASS 3: Fullscreen Deferred PBR + Floor + PCF + SSAO + ACES
+            # ----------------------------------------------------------
+            GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, self._out_fbo)
+            GL.glViewport(0, 0, W, H)
+            GL.glDisable(GL.GL_DEPTH_TEST)
+
+            p = self.prog_deferred
+            GL.glUseProgram(p)
+
+            for unit, tex, uname in (
+                (0, self._gbuf_tex_ar, "u_tex_albedo_rough"),
+                (1, self._gbuf_tex_nm, "u_tex_nrm_metal"),
+                (2, self._gbuf_tex_dch, "u_tex_depth_coat_hit"),
+                (3, self._sm_tex, "u_tex_shadow"),
+            ):
+                GL.glActiveTexture(GL.GL_TEXTURE0 + unit)
+                GL.glBindTexture(GL.GL_TEXTURE_2D, tex)
+                GL.glUniform1i(GL.glGetUniformLocation(p, uname), unit)
+
+            GL.glUniform2f(GL.glGetUniformLocation(p, "u_res"), float(W), float(H))
+            GL.glUniform3f(GL.glGetUniformLocation(p, "u_eye"), float(eye[0]), float(eye[1]), float(eye[2]))
+            GL.glUniform3f(GL.glGetUniformLocation(p, "u_cam_r"), float(cam_r[0]), float(cam_r[1]), float(cam_r[2]))
+            GL.glUniform3f(GL.glGetUniformLocation(p, "u_cam_u"), float(cam_u[0]), float(cam_u[1]), float(cam_u[2]))
+            GL.glUniform3f(GL.glGetUniformLocation(p, "u_cam_f"), float(cam_f[0]), float(cam_f[1]), float(cam_f[2]))
+            GL.glUniform1f(GL.glGetUniformLocation(p, "u_tan_x"), float(tan_half_x))
+            GL.glUniform1f(GL.glGetUniformLocation(p, "u_tan_y"), float(tan_half_y))
+            GL.glUniform1f(GL.glGetUniformLocation(p, "u_near"), float(near))
+
+            GL.glUniform3f(GL.glGetUniformLocation(p, "u_center"), float(center[0]), float(center[1]), float(center[2]))
+            GL.glUniform1f(GL.glGetUniformLocation(p, "u_radius"), float(radius))
+            GL.glUniform1i(GL.glGetUniformLocation(p, "u_add_floor"), 1 if add_floor else 0)
+            GL.glUniform1f(GL.glGetUniformLocation(p, "u_floor_y"), float(floor_y))
+            GL.glUniform3f(GL.glGetUniformLocation(p, "u_bg_top"), float(bg_top[0]), float(bg_top[1]), float(bg_top[2]))
+            GL.glUniform3f(GL.glGetUniformLocation(p, "u_bg_bot"), float(bg_bot[0]), float(bg_bot[1]), float(bg_bot[2]))
+            GL.glUniform3f(GL.glGetUniformLocation(p, "u_floor_color"), float(floor_color[0]), float(floor_color[1]), float(floor_color[2]))
+            GL.glUniform1i(GL.glGetUniformLocation(p, "u_floor_grid"), 1 if floor_grid else 0)
+
+            GL.glUniform3f(GL.glGetUniformLocation(p, "u_key_dir"), float(key_dir[0]), float(key_dir[1]), float(key_dir[2]))
+            GL.glUniform3f(GL.glGetUniformLocation(p, "u_fill_dir"), float(fill_dir[0]), float(fill_dir[1]), float(fill_dir[2]))
+            GL.glUniform3f(GL.glGetUniformLocation(p, "u_rim_dir"), float(rim_dir[0]), float(rim_dir[1]), float(rim_dir[2]))
+            GL.glUniform1f(GL.glGetUniformLocation(p, "u_key_int"), float(key_intensity))
+            GL.glUniform1f(GL.glGetUniformLocation(p, "u_fill_int"), float(fill_intensity))
+            GL.glUniform1f(GL.glGetUniformLocation(p, "u_rim_int"), float(rim_intensity))
+            GL.glUniform1f(GL.glGetUniformLocation(p, "u_amb_int"), float(ambient_intensity))
+            GL.glUniform1f(GL.glGetUniformLocation(p, "u_exposure"), float(exposure))
+
+            GL.glUniform3f(GL.glGetUniformLocation(p, "u_sm_eye"), float(sm_eye[0]), float(sm_eye[1]), float(sm_eye[2]))
+            GL.glUniform3f(GL.glGetUniformLocation(p, "u_sm_r"), float(sm_r[0]), float(sm_r[1]), float(sm_r[2]))
+            GL.glUniform3f(GL.glGetUniformLocation(p, "u_sm_u"), float(sm_u[0]), float(sm_u[1]), float(sm_u[2]))
+            GL.glUniform3f(GL.glGetUniformLocation(p, "u_sm_f"), float(sm_f[0]), float(sm_f[1]), float(sm_f[2]))
+            GL.glUniform1f(GL.glGetUniformLocation(p, "u_sm_inv_ext"), sm_inv_ext)
+            GL.glUniform1f(GL.glGetUniformLocation(p, "u_sm_zfar"), sm_zfar)
+            GL.glUniform1f(GL.glGetUniformLocation(p, "u_sm_size"), float(sm_size))
+
+            ssao_rad = float(max(4, int(5 * ssaa)))
+            ssao_rng = float(max(dist * 0.045, 0.015))
+            GL.glUniform1f(GL.glGetUniformLocation(p, "u_ssao_radius_px"), ssao_rad)
+            GL.glUniform1f(GL.glGetUniformLocation(p, "u_ssao_range"), ssao_rng)
+            GL.glUniform1f(GL.glGetUniformLocation(p, "u_ssao_strength"), 0.48)
+
+            GL.glBindVertexArray(self.fs_vao)
+            GL.glDrawArrays(GL.GL_TRIANGLES, 0, 3)
+
+            # Readback RGB8 buffer
+            GL.glPixelStorei(GL.GL_PACK_ALIGNMENT, 1)
+            raw = GL.glReadPixels(0, 0, W, H, GL.GL_RGB, GL.GL_UNSIGNED_BYTE)
+            u8 = np.frombuffer(raw, dtype=np.uint8).reshape(H, W, 3)
+            # Flip OpenGL bottom-up origin to standard top-down image
+            return np.ascontiguousarray(u8[::-1, :, :])
+        finally:
+            self._restore_context(prev_ctx, prev_surf)
+
+
+_GPU_CTX = None
+_GPU_INIT_ERROR = None
+
+
+def get_gpu_context():
+    global _GPU_CTX, _GPU_INIT_ERROR
+    if _GPU_CTX is not None:
+        return _GPU_CTX
+    if _GPU_INIT_ERROR is not None:
+        return None
+    try:
+        _GPU_CTX = _GPUStudioContext()
+        return _GPU_CTX
+    except Exception as exc:
+        _GPU_INIT_ERROR = str(exc)
+        return None
+
+
+def get_gpu_info():
+    ctx = get_gpu_context()
+    if ctx is not None:
+        return {
+            "available": True,
+            "vendor": ctx.vendor,
+            "renderer": ctx.renderer,
+            "version": ctx.version,
+            "error": None,
+        }
+    return {
+        "available": False,
+        "vendor": "",
+        "renderer": "",
+        "version": "",
+        "error": _GPU_INIT_ERROR or "Unavailable",
+    }

@@ -182,8 +182,29 @@ class StudioRenderDialog(QtWidgets.QDialog):
         info.setStyleSheet("color: #b8c2d0; font-size: 12px;")
         layout.addWidget(info)
 
+        # GPU Hardware Status Badge
+        gpu_info = studio_render.get_gpu_info()
+        if gpu_info.get("available"):
+            gpu_txt = f"⚡ GPU ускорение доступно: {gpu_info['renderer']} (OpenGL {gpu_info['version'].split()[0]})"
+            gpu_style = "color: #7ee787; font-size: 11px; font-weight: bold; padding: 4px 8px; background: #192b1e; border-radius: 4px;"
+        else:
+            gpu_txt = f"CPU режим (GPU недоступен: {gpu_info.get('error', 'no OpenGL 3.3')})"
+            gpu_style = "color: #d29922; font-size: 11px; padding: 4px 8px; background: #2b2416; border-radius: 4px;"
+        gpu_lbl = QtWidgets.QLabel(gpu_txt)
+        gpu_lbl.setStyleSheet(gpu_style)
+        layout.addWidget(gpu_lbl)
+
         form = QtWidgets.QFormLayout()
         form.setSpacing(8)
+
+        # Render backend
+        self.backend_combo = QtWidgets.QComboBox()
+        self.backend_combo.addItems([
+            "Авто (GPU OpenGL → CPU)",
+            "Только GPU (OpenGL 3.3)",
+            "Только CPU (NumPy)",
+        ])
+        form.addRow("Движок (Backend):", self.backend_combo)
 
         # Camera mode
         self.cam_combo = QtWidgets.QComboBox()
@@ -292,8 +313,10 @@ class StudioRenderDialog(QtWidgets.QDialog):
 
         res_map = [(1280, 720), (1000, 660), (1920, 1080), (800, 800)]
         mat_map = ["cd_matte", "cd_plastic", "gear_metal", "custom_pbr"]
+        backend_map = ["auto", "gpu", "cpu"]
         res = res_map[self.res_combo.currentIndex()]
         mat_mode = mat_map[self.mat_combo.currentIndex()]
+        backend_choice = backend_map[self.backend_combo.currentIndex()]
         ssaa = 2 if self.ssaa_combo.currentIndex() == 0 else 1
         out_png = self.path_edit.text().strip() or _default_output_path(label)
 
@@ -330,10 +353,12 @@ class StudioRenderDialog(QtWidgets.QDialog):
                 frame=int(hou.frame()),
                 add_floor=self.chk_floor.isChecked(),
                 floor_grid=self.chk_floor.isChecked(),
+                backend=backend_choice,
             )
             dt = time.time() - t0
-            self.status_lbl.setText(f"Готово за {dt:.1f} с → {out_png}")
-            hou.ui.setStatusMessage(f"Studio Render готов за {dt:.1f} с: {out_png}")
+            used_be = studio_render.get_last_backend().upper()
+            self.status_lbl.setText(f"Готово за {dt:.2f} с [{used_be}] → {out_png}")
+            hou.ui.setStatusMessage(f"Studio Render [{used_be}] готов за {dt:.2f} с: {out_png}")
             # Refresh next default filename so consecutive renders don't overwrite each other
             self.path_edit.setText(_default_output_path(label))
             if self.chk_open.isChecked() and os.path.exists(out_png):

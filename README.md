@@ -1,11 +1,18 @@
-# Houdini Studio Render
+# Houdini Studio Render v2.0 (GPU + CPU)
 
 ![Houdini Studio Render Demo](preview/studio_render_demo.png)
 
-Встроенный софтовый 3D PBR-рендерер на базе `numpy` + `Pillow` и кнопка **Studio Render** для полки **SideFX Houdini 20.5**.  
-Работает прямо внутри Houdini UI и `hython` без внешней лицензии Karma/Mantra.
+Встроенный 3D PBR-рендерер с **аппаратным GPU-ускорением (OpenGL 3.3 Core)** и автоматическим CPU-фолбэком (`numpy` + `Pillow`), а также кнопка **Studio Render** для полки **SideFX Houdini 20.5**.  
+Работает прямо внутри Houdini UI и `hython` без внешней лицензии Karma/Mantra и без установки сторонних `pip`-пакетов (использует встроенные в Houdini `PySide2` и `PyOpenGL`).
+
+### ⚡ GPU OpenGL 3.3 vs CPU NumPy (бенчмарк на NVIDIA Quadro RTX 3000)
+
+![GPU vs CPU Benchmark](preview/gpu_vs_cpu_benchmark.png)
+
+*Сцена `Street Light + Cable` (15 747 полигонов, `1280×720` @ `2× SSAA` = `2560×1440`): **0.43 с на GPU** против **7.34 с на CPU** (**ускорение в 17× раза** при более чёткой карте теней `1536×1536` и совпадении картинки `PSNR = 43.8 dB`).*
 
 ## Возможности
+- **Аппаратное GPU-ускорение (`backend="auto" | "gpu" | "cpu"`)** — 3-проходный deferred PBR пайплайн на OpenGL 3.3 Core (Shadow Map `1536×1536` → MRT G-Buffer → полноэкранный PBR + PCF + SSAO + ACES) с безопасным сохранением/восстановлением контекста Houdini и прозрачным откатом на CPU NumPy при отсутствии GPU.
 - **Рендер из текущего Viewport** — автоматически считывает позицию, направление и FOV активной камеры вьюпорта (что видите на экране, то и рендерится) либо строит авто-орбиту 3/4 вокруг объекта.
 - **Умный выбор геометрии** — рендерит выделенную SOP-ноду, выделенные OBJ-объекты (авто-сборка в мировых координатах) или всю видимую сцену `/obj` целиком.
 - **4 пресета PBR-материалов**:
@@ -46,12 +53,16 @@ studio_render.render_sop_studio(
     material_mode="cd_matte",
     add_floor=True,
     floor_grid=True,
+    backend="auto",      # "auto" (GPU -> CPU), "gpu" или "cpu"
+    shadow_res=1536,     # разрешение карты теней (по умолчанию 1536 на GPU / 768 на CPU)
 )
 ```
 
 ## Структура репозитория
-- `studio_render.py` — ядро 3D PBR-рендерера и генератор коллажей `compose_showcase_grid()`.
-- `shelf_studio_render.py` — Qt-диалог (`hutil.Qt` / `PySide2`) и логика кнопки для полки Houdini.
+- `studio_render.py` — ядро 3D PBR-рендерера (маршрутизация GPU/CPU, извлечение геометрии, `compose_showcase_grid()`).
+- `studio_render_gpu.py` — аппаратный OpenGL 3.3 Core GPU-бэкенд (GLSL-шейдеры, MRT G-Buffer, PCF, SSAO, ACES).
+- `shelf_studio_render.py` — Qt-диалог (`hutil.Qt` / `PySide2`) с выбором движка и статусом GPU.
 - `toolbar/studio_render.shelf` — готовый файл полки Houdini.
 - `config/Icons/studio_render.svg` — векторная иконка инструмента.
 - `preview/studio_render_demo.png` — демонстрация пресетов материалов.
+- `preview/gpu_vs_cpu_benchmark.png` — сравнение скорости и качества GPU vs CPU.

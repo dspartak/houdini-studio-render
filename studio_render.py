@@ -1,6 +1,10 @@
 """
-High-Quality Vectorized NumPy + PIL 3D PBR Studio Renderer for SideFX Houdini 20.5.
+High-Quality GPU (OpenGL 3.3 Core) + Vectorized CPU (NumPy + PIL) 3D PBR Studio Renderer
+for SideFX Houdini 20.5.
 Features:
+  - Hardware-accelerated OpenGL 3.3 Core GPU backend (Quadro / GeForce / Radeon / Intel)
+    using Houdini's built-in PySide2 + PyOpenGL (zero external pip dependencies) with
+    automatic transparent fallback to the NumPy CPU backend
   - Extracts real triangulated geometry directly from Houdini SOPs (supports Packed Prims, Cd, gear_id, etc.)
   - Exact perspective Z-buffered rasterization (zero sorting artifacts)
   - Orthographic Key-Light Shadow Map with 3x3 PCF soft shadows (self-shadowing + studio floor shadows)
@@ -13,9 +17,33 @@ Features:
 
 import math
 import os
+import sys
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 import hou
+
+_THIS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _THIS_DIR not in sys.path:
+    sys.path.insert(0, _THIS_DIR)
+
+try:
+    import studio_render_gpu as _gpu_mod
+except Exception:
+    _gpu_mod = None
+
+_LAST_BACKEND = "cpu"
+
+
+def get_gpu_info():
+    """Return dict describing GPU availability and OpenGL renderer details."""
+    if _gpu_mod is None:
+        return {"available": False, "vendor": "", "renderer": "", "version": "", "error": "studio_render_gpu missing"}
+    return _gpu_mod.get_gpu_info()
+
+
+def get_last_backend():
+    """Return the backend ('gpu' or 'cpu') used by the most recent render_sop_studio() call."""
+    return _LAST_BACKEND
 
 
 def _extract_sop_mesh(sop_node, frame=1, material_mode="cd_matte", double_sided=False, wire_radius=0.0):
@@ -142,6 +170,14 @@ def _extract_sop_mesh(sop_node, frame=1, material_mode="cd_matte", double_sided=
                 'f@rough = 0.72; f@metal = 0.0; f@coat = 0.0;\n'
             )
 
+        # Append C++-speed triangle vertex index export so Python never loops over prims
+        idx_snippet = (
+            '\nint _tpts[] = primpoints(0, @primnum);\n'
+            'if (len(_tpts) >= 3) { i@_ti0 = _tpts[0]; i@_ti1 = _tpts[1]; i@_ti2 = _tpts[2]; }\n'
+            'else { i@_ti0 = 0; i@_ti1 = 0; i@_ti2 = 0; }\n'
+        )
+        mat_wr.parm("snippet").set(mat_wr.parm("snippet").eval() + idx_snippet)
+
         mat_wr.cook(force=True)
         geo = mat_wr.geometry()
         n_pts = len(geo.points())
@@ -171,13 +207,19 @@ def _extract_sop_mesh(sop_node, frame=1, material_mode="cd_matte", double_sided=
             nan=0.0, posinf=1.0, neginf=0.0,
         ), 0.0, 1.0)
 
-        tris = np.empty((n_prims, 3), dtype=np.int32)
-        for i, pr in enumerate(geo.prims()):
-            vs = pr.vertices()
-            if len(vs) >= 3:
-                tris[i, 0] = vs[0].point().number()
-                tris[i, 1] = vs[1].point().number()
-                tris[i, 2] = vs[2].point().number()
+        try:
+            ti0 = np.frombuffer(geo.primIntAttribValuesAsString("_ti0"), dtype=np.int32)
+            ti1 = np.frombuffer(geo.primIntAttribValuesAsString("_ti1"), dtype=np.int32)
+            ti2 = np.frombuffer(geo.primIntAttribValuesAsString("_ti2"), dtype=np.int32)
+            tris = np.stack((ti0, ti1, ti2), axis=1).astype(np.int32, copy=True)
+        except Exception:
+            tris = np.empty((n_prims, 3), dtype=np.int32)
+            for i, pr in enumerate(geo.prims()):
+                vs = pr.vertices()
+                if len(vs) >= 3:
+                    tris[i, 0] = vs[0].point().number()
+                    tris[i, 1] = vs[1].point().number()
+                    tris[i, 2] = vs[2].point().number()
 
         v0 = P[tris[:, 0]]
         v1 = P[tris[:, 1]]
@@ -352,8 +394,16 @@ def render_sop_studio(
     rim_intensity=1.05,
     ambient_intensity=0.28,
     exposure=1.05,
+    backend="auto",
+    shadow_res=None,
 ):
-    """Render a Houdini SOP node into a studio-lit PBR PNG image."""
+    """Render a Houdini SOP node into a studio-lit PBR PNG image.
+
+    `backend`:
+      - "auto" (default): uses OpenGL 3.3 Core GPU when available, else falls back to CPU NumPy.
+      - "gpu": forces OpenGL 3.3 Core GPU (raises RuntimeError if unavailable).
+      - "cpu": forces vectorized CPU NumPy software renderer.
+    """
     with np.errstate(all="ignore"):
         return _render_sop_studio_impl(
             sop_node,
@@ -382,6 +432,8 @@ def render_sop_studio(
             rim_intensity=rim_intensity,
             ambient_intensity=ambient_intensity,
             exposure=exposure,
+            backend=backend,
+            shadow_res=shadow_res,
         )
 
 
@@ -412,7 +464,10 @@ def _render_sop_studio_impl(
     rim_intensity=1.05,
     ambient_intensity=0.28,
     exposure=1.05,
+    backend="auto",
+    shadow_res=None,
 ):
+    global _LAST_BACKEND
     mesh = _extract_sop_mesh(
         sop_node, frame=frame, material_mode=material_mode,
         double_sided=double_sided, wire_radius=wire_radius
@@ -460,7 +515,80 @@ def _render_sop_studio_impl(
     tan_half_y = math.tan(math.radians(fov_deg * 0.5))
     aspect = float(W) / float(H)
     tan_half_x = tan_half_y * aspect
+    near = max(0.01, dist * 0.01)
 
+    # 3-Point Studio Light Directions relative to camera view yaw
+    cam_yaw_deg = math.degrees(math.atan2(float(-cam_f[0]), float(-cam_f[2])))
+    light_base = cam_yaw_deg if cam_pos is not None else cam_angles[0]
+    key_az = math.radians(light_base + 42.0)
+    key_el = math.radians(52.0)
+    key_dir = np.array([
+        math.cos(key_el) * math.sin(key_az),
+        math.sin(key_el),
+        math.cos(key_el) * math.cos(key_az),
+    ], dtype=np.float32)
+    key_dir /= np.linalg.norm(key_dir)
+
+    fill_az = math.radians(light_base - 62.0)
+    fill_el = math.radians(24.0)
+    fill_dir = np.array([
+        math.cos(fill_el) * math.sin(fill_az),
+        math.sin(fill_el),
+        math.cos(fill_el) * math.cos(fill_az),
+    ], dtype=np.float32)
+    fill_dir /= np.linalg.norm(fill_dir)
+
+    rim_az = math.radians(light_base + 158.0)
+    rim_el = math.radians(36.0)
+    rim_dir = np.array([
+        math.cos(rim_el) * math.sin(rim_az),
+        math.sin(rim_el),
+        math.cos(rim_el) * math.cos(rim_az),
+    ], dtype=np.float32)
+    rim_dir /= np.linalg.norm(rim_dir)
+
+    # -----------------------------------------------------------------
+    # Fast Path: Hardware-Accelerated OpenGL 3.3 Core GPU Renderer
+    # -----------------------------------------------------------------
+    req_backend = (backend or "auto").strip().lower()
+    if req_backend in ("auto", "gpu"):
+        gpu_ctx = _gpu_mod.get_gpu_context() if _gpu_mod is not None else None
+        if gpu_ctx is not None:
+            try:
+                u8 = gpu_ctx.render_mesh(
+                    P=P, tris=tris, Cd=Cd, rough_t=rough_t, metal_t=metal_t, coat_t=coat_t, fn=fn,
+                    W=W, H=H, ssaa=ssaa,
+                    eye=eye, cam_r=cam_r, cam_u=cam_u, cam_f=cam_f,
+                    tan_half_x=tan_half_x, tan_half_y=tan_half_y, near=near, dist=dist,
+                    center=center, radius=radius,
+                    key_dir=key_dir, fill_dir=fill_dir, rim_dir=rim_dir,
+                    double_sided=double_sided, add_floor=add_floor, floor_y=floor_y,
+                    bg_top=bg_top, bg_bot=bg_bot, floor_color=floor_color, floor_grid=floor_grid,
+                    key_intensity=key_intensity, fill_intensity=fill_intensity,
+                    rim_intensity=rim_intensity, ambient_intensity=ambient_intensity,
+                    exposure=exposure,
+                    sm_size=int(shadow_res) if shadow_res is not None else 1536,
+                )
+                _LAST_BACKEND = "gpu"
+                pil_img = Image.fromarray(u8, mode="RGB")
+                if ssaa > 1:
+                    lanczos = getattr(Image, "Resampling", Image).LANCZOS
+                    pil_img = pil_img.resize(res, lanczos)
+                os.makedirs(os.path.dirname(os.path.abspath(out_png)), exist_ok=True)
+                pil_img.save(out_png, "PNG", optimize=True)
+                return out_png
+            except Exception as gpu_err:
+                if req_backend == "gpu":
+                    raise RuntimeError(f"GPU Studio Render failed: {gpu_err}") from gpu_err
+                # Auto mode: fall back cleanly to CPU NumPy renderer
+        elif req_backend == "gpu":
+            info = get_gpu_info()
+            raise RuntimeError(f"GPU Studio Render unavailable: {info.get('error', 'No OpenGL 3.3+ GPU')}")
+
+    # -----------------------------------------------------------------
+    # Fallback / Explicit Path: Vectorized CPU NumPy Software Renderer
+    # -----------------------------------------------------------------
+    _LAST_BACKEND = "cpu"
     rel = P - eye
     cx_p = rel @ cam_r
     cy_p = rel @ cam_u
@@ -474,7 +602,6 @@ def _render_sop_studio_impl(
     z1 = cz_p[tris[:, 1]]
     z2 = cz_p[tris[:, 2]]
 
-    near = max(0.01, dist * 0.01)
     vis = (z0 > near) & (z1 > near) & (z2 > near)
 
     tri_cent = (v0 + v1 + v2) * (1.0 / 3.0)
@@ -497,19 +624,10 @@ def _render_sop_studio_impl(
     sx2 = (cx_p[tris[:, 2]] * inv_z2 / tan_half_x * 0.5 + 0.5) * W
     sy2 = (0.5 - cy_p[tris[:, 2]] * inv_z2 / tan_half_y * 0.5) * H
 
-    # Light orientation relative to camera view yaw
-    cam_yaw_deg = math.degrees(math.atan2(float(-cam_f[0]), float(-cam_f[2])))
-    light_base = cam_yaw_deg if cam_pos is not None else cam_angles[0]
-    key_az = math.radians(light_base + 42.0)
-    key_el = math.radians(52.0)
-    key_dir = np.array([
-        math.cos(key_el) * math.sin(key_az),
-        math.sin(key_el),
-        math.cos(key_el) * math.cos(key_az),
-    ], dtype=np.float32)
-    key_dir /= np.linalg.norm(key_dir)
-
-    sm_data = _rasterize_shadow_map(v0, v1, v2, key_dir, center, radius, sm_size=768)
+    sm_data = _rasterize_shadow_map(
+        v0, v1, v2, key_dir, center, radius,
+        sm_size=int(shadow_res) if shadow_res is not None else 768,
+    )
 
     zbuf = np.full((H, W), 1e9, dtype=np.float32)
     tri_id = np.full((H, W), -1, dtype=np.int32)
