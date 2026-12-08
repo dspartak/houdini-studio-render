@@ -584,11 +584,14 @@ def _sample_shadow_pcf(world_pos, sm_data, bias=0.015):
     return np.where(in_b, lit, 1.0)
 
 
-def _compute_ssao(depth, valid_mask, radius_px=8, strength=0.45):
+def _compute_ssao(depth, valid_mask, radius_px=8, strength=0.45, d_scale_override=None):
     """Fast vectorized 12-tap Screen-Space Ambient Occlusion on camera depth buffer."""
     H, W = depth.shape
     occ = np.zeros((H, W), dtype=np.float32)
-    d_scale = np.percentile(depth[valid_mask], 50) if valid_mask.any() else 1.0
+    if d_scale_override is not None:
+        d_scale = float(d_scale_override)
+    else:
+        d_scale = np.percentile(depth[valid_mask], 50) if valid_mask.any() else 1.0
     rng = max(d_scale * 0.045, 0.015)
 
     offsets = [
@@ -644,6 +647,8 @@ def render_sop_studio(
     backend="auto",
     shadow_res=None,
     lighting_mode="auto",
+    tile_region=None,
+    tile_pad=24,
 ):
     """Render a Houdini SOP node into a studio-lit PBR PNG image.
 
@@ -688,6 +693,8 @@ def render_sop_studio(
             backend=backend,
             shadow_res=shadow_res,
             lighting_mode=lighting_mode,
+            tile_region=tile_region,
+            tile_pad=tile_pad,
         )
 
 
@@ -721,6 +728,8 @@ def _render_sop_studio_impl(
     backend="auto",
     shadow_res=None,
     lighting_mode="auto",
+    tile_region=None,
+    tile_pad=24,
 ):
     global _LAST_BACKEND, _LAST_LIGHTING
     mesh = _extract_sop_mesh(
@@ -765,12 +774,46 @@ def _render_sop_studio_impl(
         ], dtype=np.float32)
         cam_r, cam_u, cam_f = _look_at(eye, center, up=up_vec)
 
-    W = res[0] * ssaa
-    H = res[1] * ssaa
+    res_w, res_h = int(res[0]), int(res[1])
+    W_full = res_w * ssaa
+    H_full = res_h * ssaa
     tan_half_y = math.tan(math.radians(fov_deg * 0.5))
-    aspect = float(W) / float(H)
+    aspect = float(W_full) / float(H_full)
     tan_half_x = tan_half_y * aspect
     near = max(0.02, min(dist * 0.005, 0.4))
+
+    # Optional distributed tile sub-region (x0, y0, x1, y1) in final output pixel coordinates
+    if tile_region is not None:
+        tx0 = max(0, min(res_w - 1, int(tile_region[0])))
+        ty0 = max(0, min(res_h - 1, int(tile_region[1])))
+        tx1 = max(tx0 + 1, min(res_w, int(tile_region[2])))
+        ty1 = max(ty0 + 1, min(res_h, int(tile_region[3])))
+        pad_px = max(0, int(tile_pad))
+        px0 = max(0, tx0 - pad_px)
+        py0 = max(0, ty0 - pad_px)
+        px1 = min(res_w, tx1 + pad_px)
+        py1 = min(res_h, ty1 + pad_px)
+        sx_min = px0 * ssaa
+        sy_min = py0 * ssaa
+        sx_max = px1 * ssaa
+        sy_max = py1 * ssaa
+        W = sx_max - sx_min
+        H = sy_max - sy_min
+        u_min = (float(sx_min) / float(W_full)) * 2.0 - 1.0
+        u_max = (float(sx_max) / float(W_full)) * 2.0 - 1.0
+        v_max = 1.0 - (float(sy_min) / float(H_full)) * 2.0
+        v_min = 1.0 - (float(sy_max) / float(H_full)) * 2.0
+        ndc_bounds = (u_min, u_max, v_min, v_max)
+        padded_out_res = (px1 - px0, py1 - py0)
+        crop_box = (tx0 - px0, ty0 - py0, tx1 - px0, ty1 - py0)
+    else:
+        sx_min = 0
+        sy_min = 0
+        W = W_full
+        H = H_full
+        ndc_bounds = (-1.0, 1.0, -1.0, 1.0)
+        padded_out_res = (res_w, res_h)
+        crop_box = None
 
     # -----------------------------------------------------------------
     # Resolve Lighting Rig: Native Houdini /obj Lights vs 3-Point Studio
@@ -907,12 +950,15 @@ def _render_sop_studio_impl(
                     bg_top=bg_top, bg_bot=bg_bot, floor_color=floor_color, floor_grid=floor_grid,
                     exposure=exposure,
                     sm_size=int(shadow_res) if shadow_res is not None else 1536,
+                    ndc_bounds=ndc_bounds,
                 )
                 _LAST_BACKEND = "gpu"
                 pil_img = Image.fromarray(u8, mode="RGB")
                 if ssaa > 1:
                     lanczos = getattr(Image, "Resampling", Image).LANCZOS
-                    pil_img = pil_img.resize(res, lanczos)
+                    pil_img = pil_img.resize(padded_out_res, lanczos)
+                if crop_box is not None:
+                    pil_img = pil_img.crop(crop_box)
                 os.makedirs(os.path.dirname(os.path.abspath(out_png)), exist_ok=True)
                 pil_img.save(out_png, "PNG", optimize=True)
                 return out_png
@@ -956,12 +1002,12 @@ def _render_sop_studio_impl(
     inv_z1 = 1.0 / np.maximum(z1, near)
     inv_z2 = 1.0 / np.maximum(z2, near)
 
-    sx0 = (cx_p[tris[:, 0]] * inv_z0 / tan_half_x * 0.5 + 0.5) * W
-    sy0 = (0.5 - cy_p[tris[:, 0]] * inv_z0 / tan_half_y * 0.5) * H
-    sx1 = (cx_p[tris[:, 1]] * inv_z1 / tan_half_x * 0.5 + 0.5) * W
-    sy1 = (0.5 - cy_p[tris[:, 1]] * inv_z1 / tan_half_y * 0.5) * H
-    sx2 = (cx_p[tris[:, 2]] * inv_z2 / tan_half_x * 0.5 + 0.5) * W
-    sy2 = (0.5 - cy_p[tris[:, 2]] * inv_z2 / tan_half_y * 0.5) * H
+    sx0 = (cx_p[tris[:, 0]] * inv_z0 / tan_half_x * 0.5 + 0.5) * W_full - sx_min
+    sy0 = (0.5 - cy_p[tris[:, 0]] * inv_z0 / tan_half_y * 0.5) * H_full - sy_min
+    sx1 = (cx_p[tris[:, 1]] * inv_z1 / tan_half_x * 0.5 + 0.5) * W_full - sx_min
+    sy1 = (0.5 - cy_p[tris[:, 1]] * inv_z1 / tan_half_y * 0.5) * H_full - sy_min
+    sx2 = (cx_p[tris[:, 2]] * inv_z2 / tan_half_x * 0.5 + 0.5) * W_full - sx_min
+    sy2 = (0.5 - cy_p[tris[:, 2]] * inv_z2 / tan_half_y * 0.5) * H_full - sy_min
 
     sm_data = (
         _rasterize_shadow_map(
@@ -1012,8 +1058,8 @@ def _render_sop_studio_impl(
             sub_z[upd] = z[upd]
             tri_id[iy0:iy1 + 1, ix0:ix1 + 1][upd] = i
 
-    u_ndc = (np.arange(W, dtype=np.float32) + 0.5) / W * 2.0 - 1.0
-    v_ndc = 1.0 - (np.arange(H, dtype=np.float32) + 0.5) / H * 2.0
+    u_ndc = (np.arange(W, dtype=np.float32) + sx_min + 0.5) / float(W_full) * 2.0 - 1.0
+    v_ndc = 1.0 - (np.arange(H, dtype=np.float32) + sy_min + 0.5) / float(H_full) * 2.0
     ug, vg = np.meshgrid(u_ndc, v_ndc)
 
     ray_cam_x = ug * tan_half_x
@@ -1063,7 +1109,13 @@ def _render_sop_studio_impl(
             img[hit_fl] = img[hit_fl] * (1.0 - fade[:, None]) + fl_col * fade[:, None]
 
     if hit_mesh.any():
-        ssao = _compute_ssao(zbuf, hit_mesh, radius_px=max(4, int(5 * ssaa)), strength=0.48)
+        ssao = _compute_ssao(
+            zbuf,
+            hit_mesh,
+            radius_px=max(4, int(5 * ssaa)),
+            strength=0.48,
+            d_scale_override=dist if tile_region is not None else None,
+        )
         tid = tri_id[hit_mesh]
         z_m = zbuf[hit_mesh]
         wpos = eye[None, :] + z_m[:, None] * ray_step[hit_mesh]
@@ -1126,7 +1178,9 @@ def _render_sop_studio_impl(
     pil_img = Image.fromarray(u8, mode="RGB")
     if ssaa > 1:
         lanczos = getattr(Image, "Resampling", Image).LANCZOS
-        pil_img = pil_img.resize(res, lanczos)
+        pil_img = pil_img.resize(padded_out_res, lanczos)
+    if crop_box is not None:
+        pil_img = pil_img.crop(crop_box)
 
     os.makedirs(os.path.dirname(os.path.abspath(out_png)), exist_ok=True)
     pil_img.save(out_png, "PNG", optimize=True)

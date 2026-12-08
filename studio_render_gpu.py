@@ -61,6 +61,7 @@ uniform float u_tan_x;
 uniform float u_tan_y;
 uniform float u_near;
 uniform float u_far;
+uniform vec4 u_tile_xform; // (u_scale, u_bias, v_scale, v_bias)
 
 out vec3 v_wpos;
 out vec3 v_nrm;
@@ -83,7 +84,9 @@ void main() {
     v_pbr = in_pbr;
     v_lin_z = cz;
 
-    gl_Position = vec4(cx / u_tan_x, cy / u_tan_y, A * cz + B, cz);
+    float clip_x = (cx / u_tan_x) * u_tile_xform.x + cz * u_tile_xform.y;
+    float clip_y = (cy / u_tan_y) * u_tile_xform.z + cz * u_tile_xform.w;
+    gl_Position = vec4(clip_x, clip_y, A * cz + B, cz);
 }
 """
 
@@ -140,6 +143,7 @@ uniform sampler2D u_tex_depth_coat_hit;
 uniform sampler2D u_tex_shadow;
 
 uniform vec2 u_res;
+uniform vec4 u_ndc_bounds; // (u_min, u_max, v_min, v_max)
 uniform vec3 u_eye;
 uniform vec3 u_cam_r;
 uniform vec3 u_cam_u;
@@ -285,8 +289,8 @@ void eval_light(int idx, vec3 wpos, out vec3 L, out vec3 radiance, out float is_
 }
 
 void main() {
-    float u_ndc = v_uv.x * 2.0 - 1.0;
-    float v_ndc = v_uv.y * 2.0 - 1.0;
+    float u_ndc = mix(u_ndc_bounds.x, u_ndc_bounds.y, v_uv.x);
+    float v_ndc = mix(u_ndc_bounds.z, u_ndc_bounds.w, v_uv.y);
 
     vec3 ray_step = (u_ndc * u_tan_x) * u_cam_r + (v_ndc * u_tan_y) * u_cam_u + u_cam_f;
     vec3 ray_dir = normalize(ray_step);
@@ -614,6 +618,7 @@ class _GPUStudioContext:
         double_sided, add_floor, floor_y, bg_top, bg_bot, floor_color, floor_grid,
         exposure,
         sm_size=1536,
+        ndc_bounds=(-1.0, 1.0, -1.0, 1.0),
     ):
         GL = self.GL
         prev_ctx = self.QtGui.QOpenGLContext.currentContext()
@@ -697,6 +702,14 @@ class _GPUStudioContext:
             GL.glClearDepth(1.0)
             GL.glClear(GL.GL_COLOR_BUFFER_BIT | GL.GL_DEPTH_BUFFER_BIT)
 
+            u_min, u_max, v_min, v_max = (float(ndc_bounds[0]), float(ndc_bounds[1]), float(ndc_bounds[2]), float(ndc_bounds[3]))
+            u_span = max(u_max - u_min, 1e-6)
+            v_span = max(v_max - v_min, 1e-6)
+            u_scale = 2.0 / u_span
+            u_bias = -(u_max + u_min) / u_span
+            v_scale = 2.0 / v_span
+            v_bias = -(v_max + v_min) / v_span
+
             GL.glUseProgram(self.prog_gbuf)
             GL.glUniform3f(GL.glGetUniformLocation(self.prog_gbuf, "u_eye"), float(eye[0]), float(eye[1]), float(eye[2]))
             GL.glUniform3f(GL.glGetUniformLocation(self.prog_gbuf, "u_cam_r"), float(cam_r[0]), float(cam_r[1]), float(cam_r[2]))
@@ -706,6 +719,7 @@ class _GPUStudioContext:
             GL.glUniform1f(GL.glGetUniformLocation(self.prog_gbuf, "u_tan_y"), float(tan_half_y))
             GL.glUniform1f(GL.glGetUniformLocation(self.prog_gbuf, "u_near"), float(near))
             GL.glUniform1f(GL.glGetUniformLocation(self.prog_gbuf, "u_far"), far_clip)
+            GL.glUniform4f(GL.glGetUniformLocation(self.prog_gbuf, "u_tile_xform"), u_scale, u_bias, v_scale, v_bias)
             GL.glUniform1i(GL.glGetUniformLocation(self.prog_gbuf, "u_double_sided"), 1 if double_sided else 0)
 
             GL.glDrawArrays(GL.GL_TRIANGLES, 0, n_verts)
@@ -731,6 +745,7 @@ class _GPUStudioContext:
                 GL.glUniform1i(GL.glGetUniformLocation(p, uname), unit)
 
             GL.glUniform2f(GL.glGetUniformLocation(p, "u_res"), float(W), float(H))
+            GL.glUniform4f(GL.glGetUniformLocation(p, "u_ndc_bounds"), u_min, u_max, v_min, v_max)
             GL.glUniform3f(GL.glGetUniformLocation(p, "u_eye"), float(eye[0]), float(eye[1]), float(eye[2]))
             GL.glUniform3f(GL.glGetUniformLocation(p, "u_cam_r"), float(cam_r[0]), float(cam_r[1]), float(cam_r[2]))
             GL.glUniform3f(GL.glGetUniformLocation(p, "u_cam_u"), float(cam_u[0]), float(cam_u[1]), float(cam_u[2]))
