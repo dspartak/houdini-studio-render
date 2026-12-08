@@ -18,6 +18,7 @@ Features:
 import math
 import os
 import sys
+import time
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 import hou
@@ -47,11 +48,24 @@ def get_last_backend():
 
 
 _LAST_LIGHTING = "studio"
+_LAST_STATS = {
+    "polygons": 0,
+    "triangles": 0,
+    "render_time": 0.0,
+    "res": (0, 0),
+    "backend": "cpu",
+    "lighting": "studio",
+}
 
 
 def get_last_lighting():
     """Return the lighting rig ('scene', 'hybrid', or 'studio') used by the most recent render."""
     return _LAST_LIGHTING
+
+
+def get_last_stats():
+    """Return dict with polygon count, triangle count, render_time, resolution, backend, lighting."""
+    return dict(_LAST_STATS)
 
 
 def _eval_parm_safe(node, name, default=None):
@@ -335,6 +349,9 @@ def _extract_sop_mesh(sop_node, frame=1, material_mode="cd_matte", double_sided=
         else:
             pre_div = clean
 
+        pre_div.cook(force=True)
+        n_source_polys = len(pre_div.geometry().prims())
+
         div = prep.createNode("divide", "triangulate")
         div.setInput(0, pre_div)
         if div.parm("convex"):
@@ -476,15 +493,18 @@ def _extract_sop_mesh(sop_node, frame=1, material_mode="cd_matte", double_sided=
         valid = fn_len[:, 0] > 1e-10
         fn = np.where(fn_len > 1e-10, fn / np.maximum(fn_len, 1e-10), np.array([[0.0, 1.0, 0.0]], dtype=np.float32))
 
+        valid_tris = tris[valid]
         return {
             "P": P,
-            "tris": tris[valid],
+            "tris": valid_tris,
             "Cd": Cd[valid],
             "rough": rough[valid],
             "metal": metal[valid],
             "coat": coat[valid],
             "fn": fn[valid],
             "double_sided": double_sided,
+            "n_polys": int(n_source_polys),
+            "n_tris": int(len(valid_tris)),
         }
     finally:
         prep.destroy()
@@ -649,6 +669,8 @@ def render_sop_studio(
     lighting_mode="auto",
     tile_region=None,
     tile_pad=24,
+    show_hud=False,
+    hud_filename=None,
 ):
     """Render a Houdini SOP node into a studio-lit PBR PNG image.
 
@@ -695,7 +717,101 @@ def render_sop_studio(
             lighting_mode=lighting_mode,
             tile_region=tile_region,
             tile_pad=tile_pad,
+            show_hud=show_hud,
+            hud_filename=hud_filename,
         )
+
+
+def _format_int_ru(val):
+    return f"{int(val):,}".replace(",", " ")
+
+
+def _draw_render_hud(
+    pil_img,
+    filename,
+    n_polys,
+    n_tris,
+    render_sec,
+    res,
+    backend_name,
+    lighting_name,
+    scene_name=None,
+):
+    """Draw a sleek translucent render-info HUD badge (filename, polygons, render time) onto pil_img."""
+    w, h = pil_img.size
+    base = pil_img.convert("RGBA")
+    overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+
+    scale_dim = min(w, h)
+    f_main_sz = max(13, int(round(scale_dim * 0.020)))
+    f_sub_sz = max(11, int(round(scale_dim * 0.017)))
+    f_main = _load_font(f_main_sz, bold=True)
+    f_sub = _load_font(f_sub_sz, bold=False)
+
+    disp_file = os.path.basename(filename) if filename else "render.png"
+    res_tag = f"{res[0]}×{res[1]}"
+    be_tag = (backend_name or "cpu").upper()
+
+    line1 = f"{disp_file}   •   {res_tag} [{be_tag}]"
+    poly_str = _format_int_ru(n_polys)
+    tri_str = _format_int_ru(n_tris)
+    if n_tris != n_polys:
+        poly_part = f"Полигоны: {poly_str} ({tri_str} тр.)"
+    else:
+        poly_part = f"Полигоны: {poly_str}"
+    time_part = f"Время: {render_sec:.2f} с"
+    parts2 = [poly_part, time_part]
+    if scene_name:
+        parts2.append(f"Сцена: {scene_name}")
+    line2 = "   •   ".join(parts2)
+
+    bb1 = draw.textbbox((0, 0), line1, font=f_main)
+    bb2 = draw.textbbox((0, 0), line2, font=f_sub)
+    tw = max(bb1[2] - bb1[0], bb2[2] - bb2[0])
+    th1 = bb1[3] - bb1[1]
+    th2 = bb2[3] - bb2[1]
+
+    pad_x = max(12, int(round(f_main_sz * 0.85)))
+    pad_y = max(8, int(round(f_main_sz * 0.55)))
+    line_gap = max(4, int(round(f_main_sz * 0.35)))
+    accent_w = max(3, int(round(f_main_sz * 0.24)))
+    accent_gap = max(8, int(round(f_main_sz * 0.55)))
+    margin = max(14, int(round(scale_dim * 0.022)))
+    radius = max(6, int(round(f_main_sz * 0.45)))
+
+    box_w = min(w - margin * 2, pad_x * 2 + accent_w + accent_gap + tw)
+    box_h = pad_y * 2 + th1 + line_gap + th2
+
+    x0 = margin
+    y1 = h - margin
+    y0 = max(margin, y1 - box_h)
+    x1 = x0 + box_w
+
+    draw.rounded_rectangle(
+        [x0, y0, x1, y1],
+        radius=radius,
+        fill=(14, 18, 26, 202),
+        outline=(84, 102, 132, 165),
+        width=max(1, int(round(scale_dim / 1000.0))),
+    )
+
+    ax0 = x0 + pad_x
+    ay0 = y0 + pad_y
+    ay1 = y1 - pad_y
+    draw.rounded_rectangle(
+        [ax0, ay0, ax0 + accent_w, ay1],
+        radius=max(1, accent_w // 2),
+        fill=(226, 114, 39, 255),
+    )
+
+    tx = ax0 + accent_w + accent_gap
+    ty1 = y0 + pad_y - bb1[1]
+    ty2 = y0 + pad_y + th1 + line_gap - bb2[1]
+    draw.text((tx, ty1), line1, fill=(242, 246, 252, 255), font=f_main)
+    draw.text((tx, ty2), line2, fill=(176, 190, 212, 255), font=f_sub)
+
+    return Image.alpha_composite(base, overlay).convert("RGB")
 
 
 def _render_sop_studio_impl(
@@ -730,8 +846,11 @@ def _render_sop_studio_impl(
     lighting_mode="auto",
     tile_region=None,
     tile_pad=24,
+    show_hud=False,
+    hud_filename=None,
 ):
-    global _LAST_BACKEND, _LAST_LIGHTING
+    global _LAST_BACKEND, _LAST_LIGHTING, _LAST_STATS
+    t_render_start = time.perf_counter()
     mesh = _extract_sop_mesh(
         sop_node, frame=frame, material_mode=material_mode,
         double_sided=double_sided, wire_radius=wire_radius
@@ -746,6 +865,8 @@ def _render_sop_studio_impl(
     metal_t = mesh["metal"]
     coat_t = mesh["coat"]
     fn = mesh["fn"]
+    n_polys = mesh.get("n_polys", len(tris))
+    n_tris = mesh.get("n_tris", len(tris))
 
     bmin = P.min(axis=0)
     bmax = P.max(axis=0)
@@ -930,6 +1051,40 @@ def _render_sop_studio_impl(
             },
         ]
 
+    def _finalize_and_save(pil_img, used_be):
+        global _LAST_STATS
+        elapsed = time.perf_counter() - t_render_start
+        _LAST_STATS = {
+            "polygons": int(n_polys),
+            "triangles": int(n_tris),
+            "render_time": float(elapsed),
+            "res": (res_w, res_h),
+            "backend": used_be,
+            "lighting": _LAST_LIGHTING,
+        }
+        if show_hud and tile_region is None:
+            hip_p = ""
+            try:
+                hp = hou.hipFile.path()
+                if hp and not hp.lower().endswith("untitled.hip"):
+                    hip_p = os.path.basename(hp)
+            except Exception:
+                pass
+            pil_img = _draw_render_hud(
+                pil_img,
+                filename=hud_filename or os.path.basename(out_png),
+                n_polys=n_polys,
+                n_tris=n_tris,
+                render_sec=elapsed,
+                res=(res_w, res_h),
+                backend_name=used_be,
+                lighting_name=_LAST_LIGHTING,
+                scene_name=hip_p or None,
+            )
+        os.makedirs(os.path.dirname(os.path.abspath(out_png)), exist_ok=True)
+        pil_img.save(out_png, "PNG", optimize=True)
+        return out_png
+
     # -----------------------------------------------------------------
     # Fast Path: Hardware-Accelerated OpenGL 3.3 Core GPU Renderer
     # -----------------------------------------------------------------
@@ -938,9 +1093,15 @@ def _render_sop_studio_impl(
         gpu_ctx = _gpu_mod.get_gpu_context() if _gpu_mod is not None else None
         if gpu_ctx is not None:
             try:
+                max_tex = int(getattr(gpu_ctx, "max_tex_size", 8192) or 8192)
+                gpu_W, gpu_H, gpu_ssaa = W, H, ssaa
+                if (gpu_W > max_tex or gpu_H > max_tex) and gpu_ssaa > 1:
+                    gpu_ssaa = 1
+                    gpu_W = padded_out_res[0]
+                    gpu_H = padded_out_res[1]
                 u8 = gpu_ctx.render_mesh(
                     P=P, tris=tris, Cd=Cd, rough_t=rough_t, metal_t=metal_t, coat_t=coat_t, fn=fn,
-                    W=W, H=H, ssaa=ssaa,
+                    W=gpu_W, H=gpu_H, ssaa=gpu_ssaa,
                     eye=eye, cam_r=cam_r, cam_u=cam_u, cam_f=cam_f,
                     tan_half_x=tan_half_x, tan_half_y=tan_half_y, near=near, dist=dist,
                     center=center, radius=radius,
@@ -949,19 +1110,17 @@ def _render_sop_studio_impl(
                     double_sided=double_sided, add_floor=add_floor, floor_y=floor_y,
                     bg_top=bg_top, bg_bot=bg_bot, floor_color=floor_color, floor_grid=floor_grid,
                     exposure=exposure,
-                    sm_size=int(shadow_res) if shadow_res is not None else 1536,
+                    sm_size=int(shadow_res) if shadow_res is not None else (2048 if max(res_w, res_h) >= 2560 else 1536),
                     ndc_bounds=ndc_bounds,
                 )
                 _LAST_BACKEND = "gpu"
                 pil_img = Image.fromarray(u8, mode="RGB")
-                if ssaa > 1:
+                if gpu_ssaa > 1:
                     lanczos = getattr(Image, "Resampling", Image).LANCZOS
                     pil_img = pil_img.resize(padded_out_res, lanczos)
                 if crop_box is not None:
                     pil_img = pil_img.crop(crop_box)
-                os.makedirs(os.path.dirname(os.path.abspath(out_png)), exist_ok=True)
-                pil_img.save(out_png, "PNG", optimize=True)
-                return out_png
+                return _finalize_and_save(pil_img, "gpu")
             except Exception as gpu_err:
                 if req_backend == "gpu":
                     raise RuntimeError(f"GPU Studio Render failed: {gpu_err}") from gpu_err
@@ -1182,9 +1341,7 @@ def _render_sop_studio_impl(
     if crop_box is not None:
         pil_img = pil_img.crop(crop_box)
 
-    os.makedirs(os.path.dirname(os.path.abspath(out_png)), exist_ok=True)
-    pil_img.save(out_png, "PNG", optimize=True)
-    return out_png
+    return _finalize_and_save(pil_img, "cpu")
 
 
 def _load_font(size, bold=False):

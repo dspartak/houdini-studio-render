@@ -301,14 +301,22 @@ class StudioRenderDialog(QtWidgets.QDialog):
         ])
         form.addRow("Материал:", self.mat_combo)
 
-        # Resolution
+        # Resolution presets (up to 4K UHD / 4K DCI + square & vertical formats)
+        self._res_presets = [
+            ("1280 × 720 (HD 16:9)", (1280, 720)),
+            ("1000 × 660 (README)", (1000, 660)),
+            ("1600 × 900 (HD+ 16:9)", (1600, 900)),
+            ("1920 × 1080 (Full HD 16:9)", (1920, 1080)),
+            ("2560 × 1440 (2K QHD 16:9)", (2560, 1440)),
+            ("3840 × 2160 (4K UHD 16:9)", (3840, 2160)),
+            ("4096 × 2160 (4K DCI)", (4096, 2160)),
+            ("800 × 800 (Квадрат 1:1)", (800, 800)),
+            ("1080 × 1080 (Instagram 1:1)", (1080, 1080)),
+            ("2048 × 2048 (2K Квадрат 1:1)", (2048, 2048)),
+            ("1080 × 1920 (Вертикальный 9:16)", (1080, 1920)),
+        ]
         self.res_combo = QtWidgets.QComboBox()
-        self.res_combo.addItems([
-            "1280 × 720 (HD 16:9)",
-            "1000 × 660 (README)",
-            "1920 × 1080 (Full HD)",
-            "800 × 800 (Квадрат)",
-        ])
+        self.res_combo.addItems([label for label, _ in self._res_presets])
         form.addRow("Разрешение:", self.res_combo)
 
         # SSAA quality
@@ -338,6 +346,11 @@ class StudioRenderDialog(QtWidgets.QDialog):
         self.chk_double = QtWidgets.QCheckBox("Двусторонние полигоны (Double-Sided)")
         self.chk_double.setChecked(True)
         layout.addWidget(self.chk_double)
+
+        self.chk_hud = QtWidgets.QCheckBox("Показывать инфо на рендере (файл, полигоны, время)")
+        self.chk_hud.setChecked(True)
+        self.chk_hud.setToolTip("Добавляет аккуратную плашку внизу кадра: название файла, количество полигонов/треугольников и время рендера.")
+        layout.addWidget(self.chk_hud)
 
         self.chk_open = QtWidgets.QCheckBox("Открыть готовый PNG сразу после рендера")
         self.chk_open.setChecked(True)
@@ -388,11 +401,10 @@ class StudioRenderDialog(QtWidgets.QDialog):
 
         tmp_parent = target_sop.parent() if target_sop.parent().name().startswith("tmp_studio_render") else None
 
-        res_map = [(1280, 720), (1000, 660), (1920, 1080), (800, 800)]
         mat_map = ["cd_matte", "cd_plastic", "gear_metal", "custom_pbr"]
         backend_map = ["auto", "gpu", "cpu"]
         light_map = ["auto", "scene", "hybrid", "studio"]
-        res = res_map[self.res_combo.currentIndex()]
+        res = self._res_presets[self.res_combo.currentIndex()][1]
         mat_mode = mat_map[self.mat_combo.currentIndex()]
         backend_choice = backend_map[self.backend_combo.currentIndex()]
         light_choice = light_map[self.light_combo.currentIndex()]
@@ -434,12 +446,21 @@ class StudioRenderDialog(QtWidgets.QDialog):
                 floor_grid=self.chk_floor.isChecked(),
                 backend=backend_choice,
                 lighting_mode=light_choice,
+                show_hud=self.chk_hud.isChecked(),
+                hud_filename=os.path.basename(out_png),
             )
             dt = time.time() - t0
             used_be = studio_render.get_last_backend().upper()
             used_lt = studio_render.get_last_lighting()
-            self.status_lbl.setText(f"Готово за {dt:.2f} с [{used_be} | {used_lt}] → {out_png}")
-            hou.ui.setStatusMessage(f"Studio Render [{used_be} | {used_lt}] готов за {dt:.2f} с: {out_png}")
+            st = studio_render.get_last_stats()
+            poly_txt = f"{st.get('polygons', 0):,}".replace(",", " ")
+            res_txt = f"{res[0]}×{res[1]}"
+            self.status_lbl.setText(
+                f"Готово за {dt:.2f} с | {poly_txt} полиг. | {res_txt} [{used_be} | {used_lt}] → {out_png}"
+            )
+            hou.ui.setStatusMessage(
+                f"Studio Render [{used_be} | {used_lt}] {res_txt} ({poly_txt} полиг.) готов за {dt:.2f} с: {out_png}"
+            )
             # Refresh next default filename so consecutive renders don't overwrite each other
             self.path_edit.setText(_default_output_path(label))
             if self.chk_open.isChecked() and os.path.exists(out_png):

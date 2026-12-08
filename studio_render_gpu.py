@@ -489,6 +489,10 @@ class _GPUStudioContext:
             self.vendor = _s(GL.GL_VENDOR)
             self.renderer = _s(GL.GL_RENDERER)
             self.version = _s(GL.GL_VERSION)
+            try:
+                self.max_tex_size = int(GL.glGetIntegerv(GL.GL_MAX_TEXTURE_SIZE))
+            except Exception:
+                self.max_tex_size = 8192
 
             self.prog_shadow = _link_program(GL, _SHADOW_VERT, _SHADOW_FRAG)
             self.prog_gbuf = _link_program(GL, _GBUF_VERT, _GBUF_FRAG)
